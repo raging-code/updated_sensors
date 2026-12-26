@@ -10,8 +10,8 @@
 #include <WebServer.h>
 
 // ---- WiFi and server settings: edit these for your network ----
-const char* ssid = "HUAWEI-2.4G-SW5u";
-const char* password = "nrgtnfmly";
+const char* ssid = "HUAWEI-z3UH";
+const char* password = "NargatanFMLY";
 
 // IPv4 address and port of the PC running server/main.py
 const char* pc_server = "192.168.18.8";
