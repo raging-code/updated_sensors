@@ -103,6 +103,8 @@ float cal_factor = -7050.0;
 float empty_dist = 0.0, full_dist = 0.0;
 bool empty_cal = false, full_cal = false;
 int solenoid_time = 10;
+int fill_level = 1000;  // raw ADC value where filling stops
+int water_raw = 0;      // latest raw reading from the sensor on GPIO 39
 
 // ---- Test sequence ----
 // Steps run in this order. The number sent as "test_state" is the position
@@ -132,6 +134,14 @@ void allSensorRelays(bool on);
 void setRelay(int relay, bool on);
 void sendSensorData();
 void cancelTest();
+
+// Reads the water sensor (average of 5) and compares it with the fill level
+void readWaterSensor() {
+  long sum = 0;
+  for (int i = 0; i < 5; i++) sum += analogRead(WATER_DETECT_PIN);
+  water_raw = sum / 5;
+  sensors.water_detected = water_raw >= fill_level;
+}
 
 // Logs an action with its time in milliseconds
 void printAction(const char* action) {
@@ -452,7 +462,7 @@ void checkConnections() {
   sensors.loadcell_ok = scale.is_ready();
   float test = readUltrasonic();
   sensors.waterlevel_ok = (test > 0 && test < 500);
-  sensors.water_detected = digitalRead(WATER_DETECT_PIN) == HIGH;
+  readWaterSensor();
 
   if (!status_printed) {
     Serial.println("\n[STATUS] Sensor Connection Check:");
@@ -515,7 +525,6 @@ enum ManualMode { MANUAL_OFF, MANUAL_FILL, MANUAL_DRAIN };
 ManualMode manual_mode = MANUAL_OFF;
 unsigned long manual_start = 0;
 const unsigned long MAX_FILL_MS = 30000;
-const unsigned long MAX_DRAIN_MS = 60000;
 
 // Closes the pump and the drain valve
 void stopManual() {
@@ -542,7 +551,7 @@ const char* startManual(int mode) {
 void updateManual() {
   unsigned long elapsed = millis() - manual_start;
   if (manual_mode == MANUAL_FILL && (sensors.water_detected || elapsed >= MAX_FILL_MS)) stopManual();
-  if (manual_mode == MANUAL_DRAIN && elapsed >= MAX_DRAIN_MS) stopManual();
+  if (manual_mode == MANUAL_DRAIN && elapsed >= (unsigned long)solenoid_time * 1000) stopManual();
 }
 
 // Starts the sequence if nothing is already running
@@ -693,7 +702,7 @@ void updateSensors() {
   if (sensors.waterlevel_ok) {
     sensors.water_level_cm = readUltrasonic();
   }
-  sensors.water_detected = digitalRead(WATER_DETECT_PIN) == HIGH;
+  readWaterSensor();
 
   if (sensors.temp_ok) {
     if (!temp_waiting || (millis() - last_temp_read > 750)) {
@@ -765,6 +774,7 @@ h1{font-size:22px}h2{font-size:16px;margin:0 0 10px}
 section{background:#fff;border:1px solid #cfe0e3;border-radius:12px;padding:16px;margin-bottom:14px}
 button{font:inherit;padding:9px 14px;margin:3px;border:1px solid #0b7285;border-radius:8px;background:#fff;color:#0b7285;cursor:pointer}
 button.main{background:#0b7285;color:#fff;flex:1;padding:14px}button.stop{border-color:#b02a37;color:#b02a37;flex:1}
+input{font:inherit;width:6em;padding:7px;border:1px solid #cfe0e3;border-radius:8px}
 button:disabled{opacity:.4;cursor:default}.row{display:flex;flex-wrap:wrap;align-items:center}
 details{border-top:1px solid #e1ecee}summary{display:flex;justify-content:space-between;padding:12px 0;cursor:pointer}
 summary b{font-variant-numeric:tabular-nums}.body{padding-bottom:12px}p{margin:6px 0;color:#4d6b72}
@@ -774,7 +784,13 @@ summary b{font-variant-numeric:tabular-nums}.body{padding-bottom:12px}p{margin:6
 <div class="row"><button class="main" id="fill" onclick="go('/manual/fill')">Fill tank</button>
 <button class="main" id="drain" onclick="go('/manual/drain')">Drain tank</button></div>
 <div class="row"><button class="stop" onclick="go('/manual/stop')">Stop</button></div>
-<p>Fill stops when water is detected or after 30 s. Drain stops after 60 s.</p></section>
+<p>Fill stops at the fill level or after 30 s. Drain stops after the drain time.</p></section>
+<section><h2>Fill and drain settings</h2>
+<p>Water sensor reading now: <b id="raw">--</b></p>
+<p><label>Stop filling at <input id="level" type="number" min="1" max="4095"></label>
+<button onclick="$('level').value=$('raw').textContent">Use current reading</button></p>
+<p><label>Drain for <input id="secs" type="number" min="1" max="600"> seconds</label></p>
+<button onclick="go('/settings?fill='+$('level').value+'&drain='+$('secs').value)">Save settings</button></section>
 <section><h2>Sensors</h2><p>Tap a sensor to calibrate it.</p><div id="sensors"></div></section>
 <section><details style="border:0"><summary>Individual relays</summary><div id="relays"></div></details></section>
 <script>
@@ -807,6 +823,8 @@ async function refresh(){
   const units={temp:'°C',weight:'g',water_level:'cm'};CAL.forEach(c=>units[c[0]]=c[2]);
   for(const k in units)$('v_'+k).textContent=d[k]==='--'?'Not connected':d[k]+' '+units[k];
   $('factor').textContent=d.cal_factor;
+  $('raw').textContent=d.water_raw;
+  if(!shown.settings){shown.settings=true;$('level').value=d.fill_level;$('secs').value=d.drain_time;}
   CAL.forEach(([key,,,path,sk,dk,one,two])=>{
     const step=d[sk+'_cal_state'],done=d[dk+'_calibrated'],base='/cal/'+path+'/';
     $('s_'+key).textContent=step?'Step '+step+' of 2':done?'Calibrated':'Not calibrated';
@@ -830,6 +848,19 @@ void setupCalibrationRoutes() {
 
   espServer.on("/manual/fill", []() { espServer.send(200, "application/json", String("{\"message\":\"") + startManual(MANUAL_FILL) + "\"}"); });
   espServer.on("/manual/drain", []() { espServer.send(200, "application/json", String("{\"message\":\"") + startManual(MANUAL_DRAIN) + "\"}"); });
+  espServer.on("/settings", []() {
+    int level = espServer.arg("fill").toInt();
+    int seconds = espServer.arg("drain").toInt();
+    if (level < 1 || level > 4095 || seconds < 1 || seconds > 600) {
+      espServer.send(400, "application/json", "{\"error\":\"Fill level must be 1-4095 and drain time 1-600 s\"}");
+      return;
+    }
+    fill_level = level;
+    solenoid_time = seconds;
+    preferences.putInt("fill_level", fill_level);
+    preferences.putInt("solenoid_time", solenoid_time);
+    espServer.send(200, "application/json", "{\"message\":\"Settings saved\"}");
+  });
   espServer.on("/manual/stop", []() { stopManual(); espServer.send(200, "application/json", "{\"message\":\"Stopped\"}"); });
 
   espServer.on("/relay/control", []() {
@@ -863,6 +894,9 @@ void setupCalibrationRoutes() {
     json += "\"manual\":" + String((int)manual_mode) + ",";
     json += "\"testing\":" + String(state != IDLE ? "true" : "false") + ",";
     json += "\"water\":" + String(sensors.water_detected ? "true" : "false") + ",";
+    json += "\"water_raw\":" + String(water_raw) + ",";
+    json += "\"fill_level\":" + String(fill_level) + ",";
+    json += "\"drain_time\":" + String(solenoid_time) + ",";
     json += "\"cal_factor\":" + String(cal_factor);
     json += "}";
     espServer.send(200, "application/json", json);
@@ -958,6 +992,7 @@ void setup() {
   empty_dist = preferences.getFloat("empty_dist", 0.0);
   full_dist = preferences.getFloat("full_dist", 0.0);
   solenoid_time = preferences.getInt("solenoid_time", 10);
+  fill_level = preferences.getInt("fill_level", 1000);
 
   if (empty_dist > 0 && full_dist > 0) { empty_cal = true; full_cal = true; }
 
