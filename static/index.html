@@ -150,18 +150,20 @@
     </div>
 
     <script>
+        // Connection and test state
         let ws;
         let reconnectAttempts = 0;
         let testStartTime = null;
         let testInterval = null;
         let testActive = false;
-        
+
+        // Opens the live connection, handles server messages and reconnects
         function connectWebSocket() {
             const wsUrl = `ws://${window.location.hostname}:8080/ws`;
             console.log(`🔌 Connecting to WebSocket: ${wsUrl}`);
-            
+
             ws = new WebSocket(wsUrl);
-            
+
             ws.onopen = () => {
                 console.log("✅ WebSocket connected successfully");
                 document.getElementById('wsStatus').innerHTML = 'Connected';
@@ -169,31 +171,31 @@
                 document.getElementById('wsStatusIndicator').className = 'status-indicator status-online';
                 reconnectAttempts = 0;
             };
-            
+
             ws.onclose = (event) => {
                 console.log(`❌ WebSocket disconnected. Code: ${event.code}, Reason: ${event.reason}`);
                 document.getElementById('wsStatus').innerHTML = 'Disconnected';
                 document.getElementById('wsStatus').className = 'badge bg-danger';
                 document.getElementById('wsStatusIndicator').className = 'status-indicator status-offline';
                 document.getElementById('esp32Status').innerHTML = 'Unknown';
-                
+
                 reconnectAttempts++;
                 let delay = Math.min(5000, 1000 * reconnectAttempts);
                 console.log(`🔄 Reconnecting in ${delay/1000} seconds...`);
                 setTimeout(connectWebSocket, delay);
             };
-            
+
             ws.onerror = (error) => {
                 console.error("❌ WebSocket error:", error);
                 document.getElementById('wsStatus').innerHTML = 'Error';
                 document.getElementById('wsStatus').className = 'badge bg-danger';
             };
-            
+
             ws.onmessage = (event) => {
                 try {
                     const data = JSON.parse(event.data);
                     console.log("📨 Received data type:", data.type);
-                    
+
                     if (data.type === 'init') {
                         updateSensors(data.data);
                         updateRecords(data.records);
@@ -217,11 +219,11 @@
                     } else if (data.type === 'new_record') {
                         updateRecords(data.records);
                         document.getElementById('testStatus').innerHTML = '<div class="alert alert-success">✅ Test complete! New record saved.</div>';
-                        setTimeout(() => { 
-                            document.getElementById('testStatus').innerHTML = ''; 
+                        setTimeout(() => {
+                            document.getElementById('testStatus').innerHTML = '';
                             document.getElementById('testProgress').style.display = 'none';
                         }, 5000);
-                        // Reset buttons
+
                         const startBtn = document.getElementById('startTestBtn');
                         const cancelBtn = document.getElementById('cancelTestBtn');
                         startBtn.disabled = false;
@@ -246,7 +248,7 @@
                     } else if (data.type === 'test_complete') {
                         document.getElementById('testStatus').innerHTML = '<div class="alert alert-success">✅ Test sequence completed!</div>';
                         document.getElementById('testProgress').style.display = 'none';
-                        // Reset buttons
+
                         const startBtn = document.getElementById('startTestBtn');
                         const cancelBtn = document.getElementById('cancelTestBtn');
                         startBtn.disabled = false;
@@ -263,7 +265,7 @@
                         } else {
                             document.getElementById('testStatus').innerHTML = `<div class="alert alert-danger">❌ ${data.message}</div>`;
                         }
-                        // Reset buttons
+
                         const startBtn = document.getElementById('startTestBtn');
                         const cancelBtn = document.getElementById('cancelTestBtn');
                         startBtn.disabled = false;
@@ -286,12 +288,13 @@
                 }
             };
         }
-        
+
+        // Shows the current step of the test sequence
         function updateTestState(state) {
             const testProgressDiv = document.getElementById('testProgress');
             const testProgressBar = document.getElementById('testProgressBar');
             const testStatus = document.getElementById('testStatus');
-            
+
             switch(state) {
                 case 1:
                     testStatus.innerHTML = '<div class="alert alert-info">📍 Step 1: Turning on sensors...</div>';
@@ -328,7 +331,8 @@
                     break;
             }
         }
-        
+
+        // Moves the progress bar
         function updateTestProgress(percent) {
             const testProgressDiv = document.getElementById('testProgress');
             const testProgressBar = document.getElementById('testProgressBar');
@@ -338,7 +342,8 @@
             testProgressBar.style.width = percent + '%';
             testProgressBar.innerHTML = percent + '%';
         }
-        
+
+        // Reveals the progress bar
         function showTestProgress() {
             const testProgressDiv = document.getElementById('testProgress');
             testProgressDiv.style.display = 'block';
@@ -346,16 +351,18 @@
             testProgressBar.style.width = '5%';
             testProgressBar.innerHTML = '5%';
         }
-        
+
+        // Formats a reading, showing -- when there is no data
         function formatValue(value, decimals = 2) {
             if (value === null || value === undefined || value === -1) {
                 return '--';
             }
             return value.toFixed(decimals);
         }
-        
+
+        // Updates the sensor cards (-1 means no data)
         function updateSensors(data) {
-            // DO
+
             if (data.do === -1) {
                 document.getElementById('doVal').innerHTML = '--';
                 document.getElementById('doVal').className = 'sensor-value sensor-value--';
@@ -363,22 +370,19 @@
                 document.getElementById('doVal').innerHTML = data.do.toFixed(2);
                 document.getElementById('doVal').className = 'sensor-value';
             }
-            
-            // Temperature
+
             if (data.temperature === -1) {
                 document.getElementById('tempVal').innerHTML = '--';
             } else {
                 document.getElementById('tempVal').innerHTML = data.temperature.toFixed(1);
             }
-            
-            // Compensated DO
+
             if (data.compensated_do === -1) {
                 document.getElementById('compDoVal').innerHTML = '--';
             } else {
                 document.getElementById('compDoVal').innerHTML = data.compensated_do.toFixed(2);
             }
-            
-            // pH
+
             if (data.ph === -1) {
                 document.getElementById('phVal').innerHTML = '--';
                 document.getElementById('phVal').className = 'sensor-value sensor-value--';
@@ -386,8 +390,7 @@
                 document.getElementById('phVal').innerHTML = data.ph.toFixed(2);
                 document.getElementById('phVal').className = 'sensor-value';
             }
-            
-            // TDS
+
             if (data.tds === -1) {
                 document.getElementById('tdsVal').innerHTML = '--';
                 document.getElementById('tdsVal').className = 'sensor-value sensor-value--';
@@ -395,8 +398,7 @@
                 document.getElementById('tdsVal').innerHTML = Math.round(data.tds);
                 document.getElementById('tdsVal').className = 'sensor-value';
             }
-            
-            // Turbidity
+
             if (data.turbidity === -1) {
                 document.getElementById('turbVal').innerHTML = '--';
                 document.getElementById('turbVal').className = 'sensor-value sensor-value--';
@@ -404,8 +406,7 @@
                 document.getElementById('turbVal').innerHTML = Math.round(data.turbidity);
                 document.getElementById('turbVal').className = 'sensor-value';
             }
-            
-            // Alkalinity (estimated)
+
             if (data.alkalinity_est == null || data.alkalinity_est === -1) {
                 document.getElementById('alkVal').innerHTML = '--';
                 document.getElementById('alkVal').className = 'sensor-value sensor-value--';
@@ -413,8 +414,7 @@
                 document.getElementById('alkVal').innerHTML = data.alkalinity_est.toFixed(0);
                 document.getElementById('alkVal').className = 'sensor-value';
             }
-            
-            // Weight
+
             if (data.weight === -1) {
                 document.getElementById('weightVal').innerHTML = '--';
                 document.getElementById('weightVal').className = 'sensor-value sensor-value--';
@@ -422,8 +422,7 @@
                 document.getElementById('weightVal').innerHTML = data.weight.toFixed(1);
                 document.getElementById('weightVal').className = 'sensor-value';
             }
-            
-            // Water Level
+
             if (data.water_level === -1) {
                 document.getElementById('wlVal').innerHTML = '--';
                 document.getElementById('wlVal').className = 'sensor-value sensor-value--';
@@ -431,25 +430,26 @@
                 document.getElementById('wlVal').innerHTML = data.water_level.toFixed(1);
                 document.getElementById('wlVal').className = 'sensor-value';
             }
-            
+
             const waterPercent = data.water_percent || 0;
             document.getElementById('wlProgress').style.width = waterPercent + '%';
             document.getElementById('wlProgress').innerHTML = Math.round(waterPercent) + '%';
             document.getElementById('waterDetect').innerHTML = data.water_detected ? '<span class="badge bg-success">YES ✅</span>' : '<span class="badge bg-secondary">No ❌</span>';
         }
-        
+
+        // Rebuilds the table of recent tests
         function updateRecords(records) {
             const container = document.getElementById('recordsContainer');
             if (!records || records.length === 0) {
                 container.innerHTML = '<div class="text-center text-muted">📭 No records yet</div>';
                 return;
             }
-            
+
             let html = '<div class="table-responsive"><table class="table table-sm table-hover">';
             html += '<thead class="table-dark"><tr>';
             html += '<th>Time</th><th>DO (mg/L)</th><th>Temp (°C)</th><th>pH</th><th>TDS (ppm)</th><th>Turb (NTU)</th><th>Alk. est. (mg/L)</th><th>Weight (g)</th><th>Water (cm)</th>';
             html += '</tr></thead><tbody>';
-            
+
             records.forEach(rec => {
                 let time = rec.timestamp;
                 if (time.includes('T')) {
@@ -463,7 +463,7 @@
                 let alkVal = rec.alkalinity_est == null || rec.alkalinity_est === -1 ? '--' : rec.alkalinity_est.toFixed(0);
                 let weightVal = rec.weight === -1 ? '--' : rec.weight.toFixed(1);
                 let wlVal = rec.water_level === -1 ? '--' : rec.water_level.toFixed(1);
-                
+
                 html += `<tr>
                     <td><small>${time}</small></td>
                     <td>${doVal}</td>
@@ -476,28 +476,29 @@
                     <td>${wlVal}</td>
                 </tr>`;
             });
-            
+
             html += '</tbody></table></div>';
             container.innerHTML = html;
         }
-        
+
+        // Asks the server to start a test
         async function startTest() {
             const btn = document.getElementById('startTestBtn');
             const cancelBtn = document.getElementById('cancelTestBtn');
-            
+
             if (!ws || ws.readyState !== WebSocket.OPEN) {
                 console.error("WebSocket not connected");
                 document.getElementById('testStatus').innerHTML = '<div class="alert alert-danger">❌ Cannot start test: WebSocket not connected!</div>';
                 setTimeout(() => { document.getElementById('testStatus').innerHTML = ''; }, 5000);
                 return;
             }
-            
+
             btn.disabled = true;
             btn.innerHTML = '⏳ Testing...';
             cancelBtn.style.display = 'inline-block';
             testActive = true;
             document.getElementById('testStatus').innerHTML = '<div class="alert alert-info">🚀 Starting test sequence...</div>';
-            
+
             try {
                 ws.send(JSON.stringify({type: 'start_test'}));
                 console.log("📤 Start test command sent");
@@ -512,26 +513,27 @@
                 return;
             }
         }
-        
+
+        // Asks the server to cancel the running test
         async function cancelTest() {
             const btn = document.getElementById('startTestBtn');
             const cancelBtn = document.getElementById('cancelTestBtn');
-            
+
             if (!testActive) {
                 console.log("No active test to cancel");
                 return;
             }
-            
+
             if (!ws || ws.readyState !== WebSocket.OPEN) {
                 console.error("WebSocket not connected");
                 document.getElementById('testStatus').innerHTML = '<div class="alert alert-danger">❌ Cannot cancel: WebSocket not connected!</div>';
                 return;
             }
-            
+
             cancelBtn.disabled = true;
             cancelBtn.innerHTML = '⏳ Cancelling...';
             document.getElementById('testStatus').innerHTML = '<div class="alert alert-warning">🛑 Cancelling test sequence...</div>';
-            
+
             try {
                 ws.send(JSON.stringify({type: 'cancel_test'}));
                 console.log("📤 Cancel test command sent");
@@ -542,8 +544,8 @@
                 cancelBtn.innerHTML = '🛑 CANCEL TEST';
             }
         }
-        
-        // Check connection status periodically
+
+        // Periodic connection check
         setInterval(() => {
             if (ws && ws.readyState === WebSocket.OPEN) {
                 document.getElementById('wsStatus').innerHTML = 'Connected';
@@ -563,8 +565,7 @@
                 document.getElementById('esp32Status').innerHTML = 'Unknown';
             }
         }, 1000);
-        
-        // Initialize on page load
+
         window.onload = () => {
             console.log("📄 Page loaded, connecting to WebSocket...");
             connectWebSocket();

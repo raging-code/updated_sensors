@@ -12,11 +12,12 @@ from config import WS_PORT, WEB_WS_PORT, HTTP_PORT
 from database import init_db, save_test_record, get_last_5_records
 from websocket_manager import manager
 
-# Setup logging
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Global sensor data storage
+
+# Latest values from the ESP32; -1 means no data
 current_sensors = {
     'do': -1, 'temperature': -1, 'compensated_do': -1, 'ph': -1,
     'tds': -1, 'turbidity': -1, 'alkalinity_est': -1, 'weight': -1,
@@ -24,6 +25,7 @@ current_sensors = {
     'test_state': 0
 }
 
+# Creates the database when the server starts
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -35,10 +37,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# Mount static files
+
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# ========== ESP32 WebSocket Handler ==========
+
+# Receives readings (JSON) and status messages (plain text) from the ESP32
 @app.websocket("/esp32")
 async def esp32_websocket(websocket: WebSocket):
     await websocket.accept()
@@ -51,15 +54,16 @@ async def esp32_websocket(websocket: WebSocket):
             logger.info(f"📨 Received from ESP32: {data[:200]}...")
             
             try:
-                # Try to parse as JSON
+
                 sensor_data = json.loads(data)
                 
-                # Update current sensor values
+
                 for key in current_sensors:
                     if key in sensor_data:
                         current_sensors[key] = sensor_data[key]
                 
-                # Check if this is a record request (test_state == 4)
+
+                # Saves a row for every message with state 4 (STABILIZE in the firmware)
                 if sensor_data.get('test_state') == 4:
                     logger.info("💾 Recording test data from ESP32")
                     save_test_record(sensor_data)
@@ -68,7 +72,7 @@ async def esp32_websocket(websocket: WebSocket):
                         'records': get_last_5_records()
                     })
                 
-                # Broadcast to web clients
+
                 await manager.broadcast({
                     'type': 'sensor_update',
                     'data': current_sensors,
@@ -76,7 +80,7 @@ async def esp32_websocket(websocket: WebSocket):
                 })
                 
             except json.JSONDecodeError:
-                # Handle plain text commands
+
                 if data == "RECORD_CONFIRM":
                     logger.info("✅ Record confirmation received from ESP32")
                 elif data == "TEST_COMPLETE":
@@ -102,14 +106,15 @@ async def esp32_websocket(websocket: WebSocket):
         logger.error(f"❌ Error in ESP32 WebSocket: {e}")
         manager.clear_esp32()
 
-# ========== Web Client WebSocket Handler ==========
+
+# Sends live data to the dashboard and forwards its start/cancel commands
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     manager.add_web(websocket)
     logger.info(f"🌐 Web client connected. Total clients: {len(manager.web_clients)}")
     
-    # Send initial data
+
     await websocket.send_json({
         'type': 'init',
         'data': current_sensors,
@@ -181,7 +186,8 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"❌ Error in web WebSocket: {e}")
         manager.remove_web(websocket)
 
-# ========== HTTP Endpoints ==========
+
+# Serves the dashboard
 @app.get("/")
 async def get_index():
     html_path = os.path.join("static", "index.html")
@@ -192,11 +198,13 @@ async def get_index():
         logger.error(f"❌ index.html not found at {html_path}")
         return HTMLResponse(content="<h1>index.html not found</h1>", status_code=404)
 
+# Last 5 saved tests
 @app.get("/api/records")
 async def get_records():
     records = get_last_5_records()
     return {"records": records}
 
+# Connection status and latest readings, handy for debugging
 @app.get("/api/status")
 async def get_status():
     return {
@@ -205,7 +213,8 @@ async def get_status():
         "last_sensor_update": current_sensors
     }
 
-# ========== Run Server ==========
+
+# Start with "python server/main.py" from the project folder
 if __name__ == "__main__":
     import uvicorn
     logger.info(f"🚀 Starting server on 0.0.0.0:{HTTP_PORT}")

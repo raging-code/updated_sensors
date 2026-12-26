@@ -2,11 +2,12 @@ import sqlite3
 from datetime import datetime
 from config import DB_FILE
 
+# Creates the table, and upgrades older databases that lack alkalinity_est
 def init_db():
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     
-    # Test records table
+
     c.execute('''CREATE TABLE IF NOT EXISTS test_records (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp DATETIME,
@@ -30,6 +31,7 @@ def init_db():
     conn.close()
     print("Database initialized")
 
+# Stores one set of readings with the current time
 def save_test_record(data):
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
@@ -48,6 +50,7 @@ def save_test_record(data):
     conn.commit()
     conn.close()
 
+# Returns the newest 5 rows as dictionaries for the dashboard
 def get_last_5_records():
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()

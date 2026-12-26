@@ -1,3 +1,6 @@
+// Water quality monitor (ESP32).
+// Reads the sensors, runs the automated test sequence, serves a calibration
+// page on port 80 and streams readings to the PC server over WebSocket.
 #include <WiFi.h>
 #include <WebSocketsClient.h>
 #include <OneWire.h>
@@ -6,26 +9,27 @@
 #include <Preferences.h>
 #include <WebServer.h>
 
-// ========== WiFi Configuration ==========
+// ---- WiFi and server settings: edit these for your network ----
 const char* ssid = "HUAWEI-2.4G-SW5u";
 const char* password = "nrgtnfmly";
 
-// PC Server for WebSocket
+// IPv4 address and port of the PC running server/main.py
 const char* pc_server = "192.168.18.8";
-const int pc_websocket_port = 8080; 
+const int pc_websocket_port = 8080;
 
-// ESP32 Web Server for Calibration
 WebServer espServer(80);
 WebSocketsClient webSocket;
 Preferences preferences;
 
-// ========== Pin Definitions ==========
+// ---- Pins ----
+// Relays are active LOW: LOW turns them on.
 #define RELAY_SENSOR1 27
 #define RELAY_SENSOR2 14
 #define RELAY_SENSOR3 13
 #define RELAY_WATER_PUMP 12
 #define RELAY_SOLENOID 33
 
+// Sensor inputs
 #define DO_PIN 32
 #define PH_PIN 35
 #define TDS_PIN 34
@@ -41,7 +45,7 @@ OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature ds18b20(&oneWire);
 HX711 scale;
 
-// ========== Sensor Structure ==========
+// Latest readings. The *_ok flags show whether each sensor is responding.
 struct {
   float do_value = 0.0;
   float temperature = 0.0;
@@ -53,7 +57,7 @@ struct {
   float weight = 0.0;
   float water_level_cm = 0.0;
   bool water_detected = false;
-  
+
   bool do_ok = false;
   bool ph_ok = false;
   bool tds_ok = false;
@@ -63,7 +67,9 @@ struct {
   bool waterlevel_ok = false;
 } sensors;
 
-// ========== Calibration Variables ==========
+// ---- Calibration data ----
+// Raw ADC values captured at known reference points, saved in flash.
+// The *_state enums track which calibration step is waiting.
 float do_zero_raw = 0.0, do_100_raw = 0.0;
 bool do_calibrated = false;
 unsigned long last_do_print = 0;
@@ -92,42 +98,47 @@ bool turb_cal_printing = false;
 enum TurbCalState { TURB_IDLE, TURB_WAITING_ZERO, TURB_WAITING_1000 };
 TurbCalState turb_cal_state = TURB_IDLE;
 
+// Load cell scale factor, tank distances (cm) and drain time (seconds)
 float cal_factor = -7050.0;
 float empty_dist = 0.0, full_dist = 0.0;
 bool empty_cal = false, full_cal = false;
 int solenoid_time = 10;
 
-// ========== Test State Machine ==========
+// ---- Test sequence ----
+// Steps run in this order. The number sent as "test_state" is the position
+// in this list, starting at IDLE = 0.
 enum TestState {
   IDLE, SENSOR_RELAY_ON, PUMP_ON, WAIT_WATER, STABILIZE, RECORD, SENSOR_RELAY_OFF, SOLENOID_ON, DONE
 };
 TestState state = IDLE;
 unsigned long state_start = 0;
 
-// ========== ADC Settings ==========
+// ---- ADC conversion ----
+// DIV_RATIO undoes the voltage divider on the analog inputs.
 const float ADC_REF = 3.9;
 const float ADC_MAX = 4095.0;
 const float DIV_RATIO = 2.0;
 const float PH_NEUTRAL = 2.5;
 const float PH_SLOPE_VAL = 0.18;
 
-// ========== Timing ==========
+// Timing and one-time status flags
 unsigned long last_data_send = 0;
 unsigned long last_temp_read = 0;
 bool temp_waiting = false;
 bool status_printed = false;
 
-// Forward declarations
+// Declared early because they are used before they are defined
 void allSensorRelays(bool on);
 void setRelay(int relay, bool on);
 void sendSensorData();
 void cancelTest();
 
-// ========== Helper Functions ==========
+// Logs an action with its time in milliseconds
 void printAction(const char* action) {
   Serial.printf("[ACTION] %s at %lu ms\n", action, millis());
 }
 
+// Prints a banner for one step of the test sequence
 void printTestStep(int step, const char* description) {
   Serial.printf("\n========================================\n");
   Serial.printf("📍 TEST STEP %d: %s\n", step, description);
@@ -135,10 +146,13 @@ void printTestStep(int step, const char* description) {
   Serial.printf("========================================\n\n");
 }
 
+// Oxygen (mg/L) that air-saturated water holds at this temperature
 float getSaturatedDO(float tempC) {
   return 14.6 - (0.394 * tempC) + (0.00714 * tempC * tempC);
 }
 
+// Converts a raw reading to pH.
+// Uncalibrated readings use a fixed default slope.
 float adcToPH(int adc, float tempC) {
   float voltage = (adc * ADC_REF / ADC_MAX) * DIV_RATIO;
   if (!ph_calibrated || ph_slope_raw <= ph_zero_raw) {
@@ -151,6 +165,7 @@ float adcToPH(int adc, float tempC) {
   return constrain(ph, 0.0, 14.0);
 }
 
+// Converts a raw reading to TDS in ppm, using the 15 and 25 ppt points
 float adcToTDS(int adc, float tempC) {
   if (!tds_calibrated || tds_25ppt_raw <= tds_15ppt_raw) {
     float voltage = (adc * ADC_REF / ADC_MAX) * DIV_RATIO;
@@ -160,19 +175,19 @@ float adcToTDS(int adc, float tempC) {
   return constrain(tds_raw, 0.0, 50000.0);
 }
 
-// ========== Alkalinity ESTIMATE (not a measurement) ==========
-// mg/L as CaCO3, assuming brackish water that behaves like diluted seawater
-// (about 115 mg/L at 35000 ppm). To calibrate to your water, measure with an
-// alkalinity test kit and set ALK_PER_TDS = kit result / TDS reading.
+// Alkalinity is an ESTIMATE (mg/L as CaCO3), not a measurement. It assumes
+// brackish water that behaves like diluted seawater. To tune it, set
+// ALK_PER_TDS = alkalinity test kit result / TDS reading.
 const float ALK_PER_TDS = 115.0 / 35000.0;
 
+// Returns -1 when the inputs it needs are not reliable
 float estimateAlkalinity() {
   if (!sensors.tds_ok || !sensors.ph_ok || !sensors.temp_ok || !tds_calibrated) return -1.0;
-  if (sensors.ph_value <= 4.5) return 0.0;  // no alkalinity left below pH 4.5
+  if (sensors.ph_value <= 4.5) return 0.0;
   return sensors.tds_value * ALK_PER_TDS;
 }
 
-// ========== DO Calibration ==========
+// ---- DO calibration: zero oxygen, then open air ----
 void startDOCalibration() {
   do_cal_state = DO_WAITING_ZERO;
   do_cal_printing = true;
@@ -182,6 +197,7 @@ void startDOCalibration() {
   Serial.println("Step 1: Place sensor in ZERO OXYGEN solution");
 }
 
+// Step 1: averages 10 readings in the zero-oxygen solution
 void setDOZeroPoint() {
   if (do_cal_state != DO_WAITING_ZERO) return;
   float sum = 0;
@@ -192,6 +208,7 @@ void setDOZeroPoint() {
   do_cal_state = DO_WAITING_100;
 }
 
+// Step 2: averages 10 readings in open air, then saves both points
 void setDO100Point() {
   if (do_cal_state != DO_WAITING_100) return;
   float sum = 0;
@@ -206,6 +223,7 @@ void setDO100Point() {
   do_cal_printing = false;
 }
 
+// Goes back to the uncalibrated formula
 void resetDOCalibration() {
   do_calibrated = false;
   do_cal_printing = false;
@@ -213,7 +231,7 @@ void resetDOCalibration() {
   Serial.println("DO calibration reset");
 }
 
-// ========== pH Calibration ==========
+// ---- pH calibration: 6.86 buffer, then 4.01 buffer ----
 void startPHCalibration() {
   ph_cal_state = PH_WAITING_6_86;
   ph_cal_printing = true;
@@ -223,6 +241,7 @@ void startPHCalibration() {
   Serial.println("Step 1: Place sensor in pH 6.86 buffer solution");
 }
 
+// Step 1: stores the pH 6.86 reading
 void setPH_6_86_Point() {
   if (ph_cal_state != PH_WAITING_6_86) return;
   float sum = 0;
@@ -233,6 +252,7 @@ void setPH_6_86_Point() {
   ph_cal_state = PH_WAITING_4_01;
 }
 
+// Step 2: stores the pH 4.01 reading and saves both points
 void setPH_4_01_Point() {
   if (ph_cal_state != PH_WAITING_4_01) return;
   float sum = 0;
@@ -247,6 +267,7 @@ void setPH_4_01_Point() {
   ph_cal_printing = false;
 }
 
+// Marks pH as uncalibrated
 void resetPHCalibration() {
   ph_calibrated = false;
   ph_cal_printing = false;
@@ -254,7 +275,7 @@ void resetPHCalibration() {
   Serial.println("pH calibration reset");
 }
 
-// ========== TDS Calibration ==========
+// ---- TDS calibration: 15 ppt, then 25 ppt ----
 void startTDSCalibration() {
   tds_cal_state = TDS_WAITING_15PPT;
   tds_cal_printing = true;
@@ -264,6 +285,7 @@ void startTDSCalibration() {
   Serial.println("Step 1: Place sensor in 15 ppt (15000 ppm) solution");
 }
 
+// Step 1: stores the 15 ppt reading
 void setTDS_15PPT_Point() {
   if (tds_cal_state != TDS_WAITING_15PPT) return;
   float sum = 0;
@@ -274,6 +296,7 @@ void setTDS_15PPT_Point() {
   tds_cal_state = TDS_WAITING_25PPT;
 }
 
+// Step 2: stores the 25 ppt reading and saves both points
 void setTDS_25PPT_Point() {
   if (tds_cal_state != TDS_WAITING_25PPT) return;
   float sum = 0;
@@ -288,6 +311,7 @@ void setTDS_25PPT_Point() {
   tds_cal_printing = false;
 }
 
+// Marks TDS as uncalibrated
 void resetTDSCalibration() {
   tds_calibrated = false;
   tds_cal_printing = false;
@@ -295,7 +319,7 @@ void resetTDSCalibration() {
   Serial.println("TDS calibration reset");
 }
 
-// ========== Turbidity Calibration ==========
+// ---- Turbidity calibration: 0 NTU, then 1000 NTU ----
 void startTurbidityCalibration() {
   turb_cal_state = TURB_WAITING_ZERO;
   turb_cal_printing = true;
@@ -305,6 +329,7 @@ void startTurbidityCalibration() {
   Serial.println("Step 1: Place sensor in DISTILLED WATER (0 NTU)");
 }
 
+// Step 1: stores the distilled water reading
 void setTurbidityZeroPoint() {
   if (turb_cal_state != TURB_WAITING_ZERO) return;
   float sum = 0;
@@ -315,6 +340,7 @@ void setTurbidityZeroPoint() {
   turb_cal_state = TURB_WAITING_1000;
 }
 
+// Step 2: stores the 1000 NTU reading and saves both points
 void setTurbidity1000Point() {
   if (turb_cal_state != TURB_WAITING_1000) return;
   float sum = 0;
@@ -329,6 +355,7 @@ void setTurbidity1000Point() {
   turb_cal_printing = false;
 }
 
+// Marks turbidity as uncalibrated
 void resetTurbidityCalibration() {
   turbidity_calibrated = false;
   turb_cal_printing = false;
@@ -336,7 +363,8 @@ void resetTurbidityCalibration() {
   Serial.println("Turbidity calibration reset");
 }
 
-// ========== Load Cell ==========
+// ---- Load cell ----
+// Applies and saves a new scale factor
 void updateLoadCellFactor(float new_factor) {
   cal_factor = new_factor;
   preferences.putFloat("weight_factor", cal_factor);
@@ -344,12 +372,14 @@ void updateLoadCellFactor(float new_factor) {
   Serial.printf("Factor updated to: %.2f\n", cal_factor);
 }
 
+// Nudges the scale factor up or down
 void adjustLoadCellFactor(int delta) {
   cal_factor += delta;
   updateLoadCellFactor(cal_factor);
 }
 
-// ========== Sensor Reading Functions ==========
+// ---- Sensor readings (return 0 when the sensor is not connected) ----
+// Dissolved oxygen in mg/L
 float readDO() {
   if (!sensors.do_ok) return 0.0;
   int adc = analogRead(DO_PIN);
@@ -360,6 +390,7 @@ float readDO() {
   return (adc * ADC_REF / ADC_MAX * DIV_RATIO / 5.0) * 20.0;
 }
 
+// pH; readings at the ADC limits mark the probe as disconnected
 float readPH() {
   if (!sensors.ph_ok) return 0.0;
   int adc = analogRead(PH_PIN);
@@ -367,12 +398,14 @@ float readPH() {
   return sensors.temp_ok ? adcToPH(adc, sensors.temperature) : (PH_NEUTRAL - (adc * ADC_REF / ADC_MAX * DIV_RATIO)) / PH_SLOPE_VAL;
 }
 
+// TDS in ppm
 float readTDS() {
   if (!sensors.tds_ok) return 0.0;
   int adc = analogRead(TDS_PIN);
   return sensors.temp_ok ? adcToTDS(adc, sensors.temperature) : (adc * ADC_REF / ADC_MAX * DIV_RATIO) * 1000;
 }
 
+// Turbidity in NTU
 float readTurbidity() {
   if (!sensors.turbidity_ok) return 0.0;
   int adc = analogRead(TURBIDITY_PIN);
@@ -382,11 +415,13 @@ float readTurbidity() {
   return constrain(5000 - ((adc * ADC_REF / ADC_MAX * DIV_RATIO) * 1125), 0.0, 4000.0);
 }
 
+// Weight in grams; keeps the last value if the HX711 is busy
 float readWeight() {
   if (!sensors.loadcell_ok) return 0.0;
   return scale.is_ready() ? scale.get_units(3) : sensors.weight;
 }
 
+// Distance to the water surface in cm (0 means no valid echo)
 float readUltrasonic() {
   digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
@@ -399,6 +434,7 @@ float readUltrasonic() {
   return (dist > 0 && dist < 500) ? dist : 0.0;
 }
 
+// Tank fill level, from the saved empty and full distances
 float getWaterPercent() {
   if (!empty_cal || !full_cal) return 0.0;
   float depth = empty_dist - sensors.water_level_cm;
@@ -406,6 +442,7 @@ float getWaterPercent() {
   return total <= 0 ? 0.0 : constrain((depth / total) * 100.0, 0.0, 100.0);
 }
 
+// Updates the *_ok flags and prints a status report once
 void checkConnections() {
   sensors.do_ok = (analogRead(DO_PIN) > 10 && analogRead(DO_PIN) < 4090);
   sensors.ph_ok = (analogRead(PH_PIN) > 10 && analogRead(PH_PIN) < 4090);
@@ -416,7 +453,7 @@ void checkConnections() {
   float test = readUltrasonic();
   sensors.waterlevel_ok = (test > 0 && test < 500);
   sensors.water_detected = digitalRead(WATER_DETECT_PIN) == HIGH;
-  
+
   if (!status_printed) {
     Serial.println("\n[STATUS] Sensor Connection Check:");
     Serial.printf("  DO Sensor: %s\n", sensors.do_ok ? "Connected" : "Not Connected");
@@ -429,6 +466,7 @@ void checkConnections() {
   }
 }
 
+// Sends all readings to the server as JSON. -1 means unavailable.
 void sendSensorData() {
   String json = "{";
   json += "\"do\":" + String(sensors.do_ok ? sensors.do_value : -1, 2) + ",";
@@ -447,6 +485,7 @@ void sendSensorData() {
   webSocket.sendTXT(json);
 }
 
+// Switches relay 1-5 (1-3 sensor power, 4 water pump, 5 drain solenoid)
 void setRelay(int relay, bool on) {
   int pin;
   switch(relay) {
@@ -463,12 +502,14 @@ void setRelay(int relay, bool on) {
   printAction(msg);
 }
 
+// Switches power for all sensors
 void allSensorRelays(bool on) {
   setRelay(1, on);
   setRelay(2, on);
   setRelay(3, on);
 }
 
+// Starts the sequence if nothing is already running
 void startTest() {
   if (state != IDLE) {
     Serial.println("Test already running!");
@@ -481,32 +522,31 @@ void startTest() {
   state_start = millis();
 }
 
+// Stops all relays and returns to IDLE
 void cancelTest() {
     if (state != IDLE) {
         Serial.println("\n╔════════════════════════════════════════╗");
         Serial.println("║     TEST CANCELLED BY USER            ║");
         Serial.println("╚════════════════════════════════════════╝\n");
-        
-        // Turn off all relays
+
         allSensorRelays(false);
-        setRelay(4, false);  // Water pump
-        setRelay(5, false);  // Solenoid
-        
-        // Reset state
+        setRelay(4, false);
+        setRelay(5, false);
+
         state = IDLE;
-        
-        // Send cancellation message to web clients
+
         webSocket.sendTXT("TEST_CANCELLED");
-        
+
         Serial.println("✅ All systems stopped. Test cancelled.");
     } else {
         Serial.println("No active test to cancel.");
     }
 }
 
+// Advances the sequence without blocking; called every 50 ms from loop()
 void updateTestMachine() {
   if (state == IDLE) return;
-  
+
   switch(state) {
     case SENSOR_RELAY_ON:
       if (millis() - state_start > 500) {
@@ -516,7 +556,7 @@ void updateTestMachine() {
         state_start = millis();
       }
       break;
-      
+
     case PUMP_ON:
       if (millis() - state_start > 500) {
         printTestStep(2, "Turn ON Water Pump Relay");
@@ -525,7 +565,7 @@ void updateTestMachine() {
         state_start = millis();
       }
       break;
-      
+
     case WAIT_WATER:
       if (millis() - state_start == 0) {
         Serial.println("\n🔄 STEP 3: Water detection sensor monitoring...");
@@ -542,14 +582,14 @@ void updateTestMachine() {
         Serial.println("Continuing test sequence without water...");
         setRelay(4, false);
         printTestStep(4, "Turn OFF Water Pump Relay (No water detected)");
-        state = STABILIZE;  // Continue to stabilization even without water
+        state = STABILIZE;
         state_start = millis();
         Serial.println("\n⏳ STEP 5: Waiting 10 minutes for sensor stabilization...");
       } else if ((millis() - state_start) % 5000 == 0 && (millis() - state_start) > 0) {
         Serial.printf("   ⏳ Waiting for water... (%lu seconds elapsed)\n", (millis() - state_start)/1000);
       }
       break;
-      
+
     case STABILIZE:
       if (millis() - state_start >= 600000) {
         printTestStep(6, "Record ALL sensor readings");
@@ -562,7 +602,7 @@ void updateTestMachine() {
         }
       }
       break;
-      
+
     case RECORD:
       Serial.println("\n📊 Recording sensor data...");
       sendSensorData();
@@ -571,7 +611,7 @@ void updateTestMachine() {
       state = SENSOR_RELAY_OFF;
       state_start = millis();
       break;
-      
+
     case SENSOR_RELAY_OFF:
       if (millis() - state_start > 500) {
         printTestStep(8, "Turn OFF Relay 1,2,3 (Sensors Power)");
@@ -580,7 +620,7 @@ void updateTestMachine() {
         state_start = millis();
       }
       break;
-      
+
     case SOLENOID_ON:
       printTestStep(9, "Turn ON Solenoid Valve Relay (drain water)");
       setRelay(5, true);
@@ -589,7 +629,7 @@ void updateTestMachine() {
       printTestStep(10, "Wait for configured time");
       Serial.printf("   ⏱️  Solenoid ON for %d seconds\n", solenoid_time);
       break;
-      
+
     case DONE:
       if (millis() - state_start >= (unsigned long)solenoid_time * 1000) {
         printTestStep(11, "Turn OFF Solenoid Valve Relay");
@@ -604,6 +644,7 @@ void updateTestMachine() {
   }
 }
 
+// Refreshes all readings; also prints live values during calibration
 void updateSensors() {
   sensors.do_value = readDO();
   sensors.ph_value = readPH();
@@ -611,12 +652,12 @@ void updateSensors() {
   sensors.turbidity = readTurbidity();
   sensors.alkalinity_est = estimateAlkalinity();
   sensors.weight = readWeight();
-  
+
   if (sensors.waterlevel_ok) {
     sensors.water_level_cm = readUltrasonic();
   }
   sensors.water_detected = digitalRead(WATER_DETECT_PIN) == HIGH;
-  
+
   if (sensors.temp_ok) {
     if (!temp_waiting || (millis() - last_temp_read > 750)) {
       sensors.temperature = ds18b20.getTempCByIndex(0);
@@ -625,28 +666,27 @@ void updateSensors() {
       temp_waiting = true;
     }
   }
-  
-  // Print continuous readings during calibration
+
   unsigned long now = millis();
-  
+
   if (do_cal_printing && do_cal_state != DO_IDLE && (now - last_do_print > 1000)) {
     int adc = analogRead(DO_PIN);
     Serial.printf("📊 DO | ADC: %4d | DO: %.2f mg/L\n", adc, sensors.do_value);
     last_do_print = now;
   }
-  
+
   if (ph_cal_printing && ph_cal_state != PH_IDLE && (now - last_ph_print > 1000)) {
     int adc = analogRead(PH_PIN);
     Serial.printf("📊 pH | ADC: %4d | pH: %.2f\n", adc, sensors.ph_value);
     last_ph_print = now;
   }
-  
+
   if (tds_cal_printing && tds_cal_state != TDS_IDLE && (now - last_tds_print > 1000)) {
     int adc = analogRead(TDS_PIN);
     Serial.printf("📊 TDS | ADC: %4d | TDS: %.0f ppm\n", adc, sensors.tds_value);
     last_tds_print = now;
   }
-  
+
   if (turb_cal_printing && turb_cal_state != TURB_IDLE && (now - last_turb_print > 1000)) {
     int adc = analogRead(TURBIDITY_PIN);
     Serial.printf("📊 Turbidity | ADC: %4d | NTU: %.0f\n", adc, sensors.turbidity);
@@ -654,6 +694,7 @@ void updateSensors() {
   }
 }
 
+// Handles commands coming from the PC server
 void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
   switch(type) {
     case WStype_CONNECTED:
@@ -678,7 +719,7 @@ void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
   }
 }
 
-// ========== Web Server with Relay Controls ==========
+// ---- Calibration web page (runs on the ESP32 itself) ----
 void sendHTML() {
   String html = "<!DOCTYPE html><html><head>";
   html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
@@ -707,38 +748,37 @@ void sendHTML() {
   html += ".factor-btn{background:#17a2b8;min-width:70px;}";
   html += "</style></head><body>";
   html += "<div class='container'><h2>ESP32 Control Panel</h2>";
-  
-  // Relay Control Section
+
   html += "<div class='card'><h3>🔌 Relay Controls</h3>";
-  
+
   html += "<div class='relay-row'><span class='relay-name'>Relay 1</span><span class='relay-desc'>Sensor 1 Power</span>";
   html += "<button class='btn-on' onclick='controlRelay(1,1)'>ON</button>";
   html += "<button class='btn-off' onclick='controlRelay(1,0)'>OFF</button></div>";
-  
+
   html += "<div class='relay-row'><span class='relay-name'>Relay 2</span><span class='relay-desc'>Sensor 2 Power</span>";
   html += "<button class='btn-on' onclick='controlRelay(2,1)'>ON</button>";
   html += "<button class='btn-off' onclick='controlRelay(2,0)'>OFF</button></div>";
-  
+
   html += "<div class='relay-row'><span class='relay-name'>Relay 3</span><span class='relay-desc'>Sensor 3 Power</span>";
   html += "<button class='btn-on' onclick='controlRelay(3,1)'>ON</button>";
   html += "<button class='btn-off' onclick='controlRelay(3,0)'>OFF</button></div>";
-  
+
   html += "<div class='relay-row'><span class='relay-name'>Relay 4</span><span class='relay-desc'>Water Pump</span>";
   html += "<button class='btn-on' onclick='controlRelay(4,1)'>ON</button>";
   html += "<button class='btn-off' onclick='controlRelay(4,0)'>OFF</button></div>";
-  
+
   html += "<div class='relay-row'><span class='relay-name'>Relay 5</span><span class='relay-desc'>Solenoid Valve (Drain)</span>";
   html += "<button class='btn-on' onclick='controlRelay(5,1)'>ON</button>";
   html += "<button class='btn-off' onclick='controlRelay(5,0)'>OFF</button></div>";
-  
+
   html += "</div>";
-  
+
   html += "<div class='card'><h3>📡 Sensor Status</h3><div id='sensorStatus'></div></div>";
   html += "<div class='card'><h3>🌊 DO Sensor</h3><div class='reading'>DO: <span id='doCurrent'>--</span> mg/L | Temp: <span id='tempCurrent'>--</span>°C</div><div id='doCalStep'></div></div>";
   html += "<div class='card'><h3>🧪 pH Sensor</h3><div class='reading'>pH: <span id='phCurrent'>--</span></div><div id='phCalStep'></div></div>";
   html += "<div class='card'><h3>💧 TDS Sensor</h3><div class='reading'>TDS: <span id='tdsCurrent'>--</span> ppm</div><div id='tdsCalStep'></div></div>";
   html += "<div class='card'><h3>🌊 Turbidity Sensor</h3><div class='reading'>Turbidity: <span id='turbCurrent'>--</span> NTU</div><div id='turbCalStep'></div></div>";
-  
+
   html += "<div class='card'><h3>⚖️ Load Cell</h3>";
   html += "<div class='reading'>Weight: <span id='weightCurrent'>--</span> g</div>";
   html += "<div style='text-align:center;margin:10px 0;'><button class='btn-secondary' onclick='sendCommand(\"/cal/weight/tare\")'>⚖️ Tare (Zero)</button></div>";
@@ -753,12 +793,12 @@ void sendHTML() {
   html += "<button class='factor-btn' onclick='adjustFactor(1000)'>+1000</button>";
   html += "</div><div>Current Factor: <strong id='currentFactor'>--</strong></div>";
   html += "<div style='font-size:12px;color:#666;margin-top:10px;'>💡 Tip: Place a known weight, adjust until reading matches</div></div>";
-  
+
   html += "<div class='card'><h3>📏 Water Level</h3>";
   html += "<p>Current: <span id='wlCurrent'>--</span> cm</p>";
   html += "<button onclick='sendCommand(\"/cal/water/empty\")'>Set Empty Level</button>";
   html += "<button onclick='sendCommand(\"/cal/water/full\")'>Set Full Level</button></div></div>";
-  
+
   html += "<script>";
   html += "let lastDoState=-1,lastPhState=-1,lastTdsState=-1,lastTurbState=-1;";
   html += "async function controlRelay(relay,state){let resp=await fetch('/relay/control?relay='+relay+'&state='+state);let data=await resp.json();alert(data.message);}";
@@ -804,14 +844,14 @@ void sendHTML() {
   html += "}catch(e){}}";
   html += "setInterval(updateAll,500);updateAll();";
   html += "</script></body></html>";
-  
+
   espServer.send(200, "text/html", html);
 }
 
+// HTTP endpoints used by the calibration page
 void setupCalibrationRoutes() {
   espServer.on("/", sendHTML);
-  
-  // Relay control endpoint
+
   espServer.on("/relay/control", []() {
     if (espServer.hasArg("relay") && espServer.hasArg("state")) {
       int relay = espServer.arg("relay").toInt();
@@ -822,7 +862,7 @@ void setupCalibrationRoutes() {
       espServer.send(400, "application/json", "{\"error\":\"Missing parameters\"}");
     }
   });
-  
+
   espServer.on("/sensor/values", []() {
     String json = "{";
     json += "\"do\":" + String(sensors.do_ok ? String(sensors.do_value, 2) : "\"--\"") + ",";
@@ -844,31 +884,31 @@ void setupCalibrationRoutes() {
     json += "}";
     espServer.send(200, "application/json", json);
   });
-  
+
   espServer.on("/cal/do/start", []() { startDOCalibration(); espServer.send(200, "application/json", "{\"message\":\"Started\"}"); });
   espServer.on("/cal/do/setzero", []() { setDOZeroPoint(); espServer.send(200, "application/json", "{\"message\":\"Zero saved\"}"); });
   espServer.on("/cal/do/set100", []() { setDO100Point(); espServer.send(200, "application/json", "{\"message\":\"100% saved\"}"); });
   espServer.on("/cal/do/cancel", []() { do_cal_state = DO_IDLE; do_cal_printing = false; espServer.send(200, "application/json", "{\"message\":\"Cancelled\"}"); });
   espServer.on("/cal/do/reset", []() { resetDOCalibration(); espServer.send(200, "application/json", "{\"message\":\"Reset\"}"); });
-  
+
   espServer.on("/cal/ph/start", []() { startPHCalibration(); espServer.send(200, "application/json", "{\"message\":\"Started\"}"); });
   espServer.on("/cal/ph/set686", []() { setPH_6_86_Point(); espServer.send(200, "application/json", "{\"message\":\"pH 6.86 saved\"}"); });
   espServer.on("/cal/ph/set401", []() { setPH_4_01_Point(); espServer.send(200, "application/json", "{\"message\":\"pH 4.01 saved\"}"); });
   espServer.on("/cal/ph/cancel", []() { ph_cal_state = PH_IDLE; ph_cal_printing = false; espServer.send(200, "application/json", "{\"message\":\"Cancelled\"}"); });
   espServer.on("/cal/ph/reset", []() { resetPHCalibration(); espServer.send(200, "application/json", "{\"message\":\"Reset\"}"); });
-  
+
   espServer.on("/cal/tds/start", []() { startTDSCalibration(); espServer.send(200, "application/json", "{\"message\":\"Started\"}"); });
   espServer.on("/cal/tds/set15ppt", []() { setTDS_15PPT_Point(); espServer.send(200, "application/json", "{\"message\":\"15ppt saved\"}"); });
   espServer.on("/cal/tds/set25ppt", []() { setTDS_25PPT_Point(); espServer.send(200, "application/json", "{\"message\":\"25ppt saved\"}"); });
   espServer.on("/cal/tds/cancel", []() { tds_cal_state = TDS_IDLE; tds_cal_printing = false; espServer.send(200, "application/json", "{\"message\":\"Cancelled\"}"); });
   espServer.on("/cal/tds/reset", []() { resetTDSCalibration(); espServer.send(200, "application/json", "{\"message\":\"Reset\"}"); });
-  
+
   espServer.on("/cal/turbidity/start", []() { startTurbidityCalibration(); espServer.send(200, "application/json", "{\"message\":\"Started\"}"); });
   espServer.on("/cal/turbidity/setzero", []() { setTurbidityZeroPoint(); espServer.send(200, "application/json", "{\"message\":\"0 NTU saved\"}"); });
   espServer.on("/cal/turbidity/set1000", []() { setTurbidity1000Point(); espServer.send(200, "application/json", "{\"message\":\"1000 NTU saved\"}"); });
   espServer.on("/cal/turbidity/cancel", []() { turb_cal_state = TURB_IDLE; turb_cal_printing = false; espServer.send(200, "application/json", "{\"message\":\"Cancelled\"}"); });
   espServer.on("/cal/turbidity/reset", []() { resetTurbidityCalibration(); espServer.send(200, "application/json", "{\"message\":\"Reset\"}"); });
-  
+
   espServer.on("/cal/weight/tare", []() { scale.tare(10); espServer.send(200, "application/json", "{\"message\":\"Tared\"}"); });
   espServer.on("/cal/weight/adjust", []() {
     if (espServer.hasArg("delta")) {
@@ -882,19 +922,19 @@ void setupCalibrationRoutes() {
       espServer.send(200, "application/json", "{\"message\":\"Set\",\"factor\":" + String(cal_factor) + "}");
     }
   });
-  
+
   espServer.on("/cal/water/empty", []() { empty_dist = sensors.water_level_cm; empty_cal = true; preferences.putFloat("empty_dist", empty_dist); espServer.send(200, "application/json", "{\"message\":\"Empty level set\"}"); });
   espServer.on("/cal/water/full", []() { full_dist = sensors.water_level_cm; full_cal = true; preferences.putFloat("full_dist", full_dist); espServer.send(200, "application/json", "{\"message\":\"Full level set\"}"); });
 }
 
-// ========== Setup ==========
+// Runs once: pins, saved calibration, sensors, WiFi, web server, WebSocket
 void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println("\n╔════════════════════════════════════════╗");
   Serial.println("║     ESP32 Water Quality System       ║");
   Serial.println("╚════════════════════════════════════════╝\n");
-  
+
   pinMode(RELAY_SENSOR1, OUTPUT);
   pinMode(RELAY_SENSOR2, OUTPUT);
   pinMode(RELAY_SENSOR3, OUTPUT);
@@ -905,77 +945,77 @@ void setup() {
   digitalWrite(RELAY_SENSOR3, HIGH);
   digitalWrite(RELAY_WATER_PUMP, HIGH);
   digitalWrite(RELAY_SOLENOID, HIGH);
-  
+
   pinMode(WATER_DETECT_PIN, INPUT);
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
-  
+
   analogSetAttenuation(ADC_11db);
   analogReadResolution(12);
-  
+
   preferences.begin("calib", false);
-  
+
   do_zero_raw = preferences.getFloat("do_zero_raw", 0.0);
   do_100_raw = preferences.getFloat("do_100_raw", 0.0);
   do_calibrated = preferences.getBool("do_calibrated", false);
-  
+
   ph_zero_raw = preferences.getFloat("ph_zero_raw", 0.0);
   ph_slope_raw = preferences.getFloat("ph_slope_raw", 0.0);
   ph_calibrated = preferences.getBool("ph_calibrated", false);
-  
+
   tds_15ppt_raw = preferences.getFloat("tds_15ppt_raw", 0.0);
   tds_25ppt_raw = preferences.getFloat("tds_25ppt_raw", 0.0);
   tds_calibrated = preferences.getBool("tds_calibrated", false);
-  
+
   turbidity_zero_raw = preferences.getFloat("turbidity_zero_raw", 0.0);
   turbidity_1000_raw = preferences.getFloat("turbidity_1000_raw", 0.0);
   turbidity_calibrated = preferences.getBool("turbidity_calibrated", false);
-  
+
   cal_factor = preferences.getFloat("weight_factor", -7050.0);
   empty_dist = preferences.getFloat("empty_dist", 0.0);
   full_dist = preferences.getFloat("full_dist", 0.0);
   solenoid_time = preferences.getInt("solenoid_time", 10);
-  
+
   if (empty_dist > 0 && full_dist > 0) { empty_cal = true; full_cal = true; }
-  
+
   ds18b20.begin();
   scale.begin(LOADCELL_DOUT, LOADCELL_SCK);
   scale.set_scale(cal_factor);
   scale.tare(10);
-  
+
   Serial.print("[WIFI] Connecting");
   WiFi.begin(ssid, password);
   while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
   Serial.println("\n[WIFI] Connected");
   Serial.print("[WIFI] IP: ");
   Serial.println(WiFi.localIP());
-  
+
   setupCalibrationRoutes();
   espServer.begin();
   Serial.print("[WEB] http://");
   Serial.println(WiFi.localIP());
-  
+
   webSocket.begin(pc_server, pc_websocket_port, "/esp32");
   webSocket.onEvent(wsEvent);
   webSocket.setReconnectInterval(5000);
-  
+
   checkConnections();
   Serial.println("\n✅ System Ready!");
   Serial.println("Waiting for commands...\n");
 }
 
-// ========== Loop ==========
+// Each task runs on its own interval, so none of them needs a long delay
 void loop() {
   espServer.handleClient();
   webSocket.loop();
-  
+
   static unsigned long last_state = 0, last_sensor = 0, last_send = 0, last_check = 0;
   unsigned long now = millis();
-  
+
   if (now - last_state >= 50) { updateTestMachine(); last_state = now; }
   if (now - last_sensor >= 100) { updateSensors(); last_sensor = now; }
   if (now - last_send >= 2000) { sendSensorData(); last_send = now; }
   if (now - last_check >= 5000) { checkConnections(); last_check = now; }
-  
+
   delay(1);
 }
