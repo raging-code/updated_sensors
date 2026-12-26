@@ -509,6 +509,42 @@ void allSensorRelays(bool on) {
   setRelay(3, on);
 }
 
+// ---- Manual fill and drain (for testing) ----
+// Both stop by themselves. Not allowed while a test is running.
+enum ManualMode { MANUAL_OFF, MANUAL_FILL, MANUAL_DRAIN };
+ManualMode manual_mode = MANUAL_OFF;
+unsigned long manual_start = 0;
+const unsigned long MAX_FILL_MS = 30000;
+const unsigned long MAX_DRAIN_MS = 60000;
+
+// Closes the pump and the drain valve
+void stopManual() {
+  if (manual_mode == MANUAL_OFF) return;
+  setRelay(4, false);
+  setRelay(5, false);
+  manual_mode = MANUAL_OFF;
+}
+
+// Starts filling or draining and returns a message for the page
+const char* startManual(int mode) {
+  if (state != IDLE) return "A test is running. Cancel it first.";
+  if (mode == MANUAL_FILL && sensors.water_detected) return "Water is already detected.";
+  stopManual();
+  setRelay(4, false);
+  setRelay(5, false);
+  setRelay(mode == MANUAL_FILL ? 4 : 5, true);
+  manual_mode = (ManualMode)mode;
+  manual_start = millis();
+  return mode == MANUAL_FILL ? "Filling" : "Draining";
+}
+
+// Automatic stop: water reached or time limit
+void updateManual() {
+  unsigned long elapsed = millis() - manual_start;
+  if (manual_mode == MANUAL_FILL && (sensors.water_detected || elapsed >= MAX_FILL_MS)) stopManual();
+  if (manual_mode == MANUAL_DRAIN && elapsed >= MAX_DRAIN_MS) stopManual();
+}
+
 // Starts the sequence if nothing is already running
 void startTest() {
   if (state != IDLE) {
@@ -518,6 +554,7 @@ void startTest() {
   Serial.println("\n╔════════════════════════════════════════╗");
   Serial.println("║     TEST SEQUENCE STARTED             ║");
   Serial.println("╚════════════════════════════════════════╝\n");
+  stopManual();
   state = SENSOR_RELAY_ON;
   state_start = millis();
 }
@@ -720,137 +757,80 @@ void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
 }
 
 // ---- Calibration web page (runs on the ESP32 itself) ----
+const char PANEL_HTML[] PROGMEM = R"html(<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Water tank control</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#eef4f5;color:#12333b;max-width:560px;margin:0 auto;padding:16px}
+h1{font-size:22px}h2{font-size:16px;margin:0 0 10px}
+section{background:#fff;border:1px solid #cfe0e3;border-radius:12px;padding:16px;margin-bottom:14px}
+button{font:inherit;padding:9px 14px;margin:3px;border:1px solid #0b7285;border-radius:8px;background:#fff;color:#0b7285;cursor:pointer}
+button.main{background:#0b7285;color:#fff;flex:1;padding:14px}button.stop{border-color:#b02a37;color:#b02a37;flex:1}
+button:disabled{opacity:.4;cursor:default}.row{display:flex;flex-wrap:wrap;align-items:center}
+details{border-top:1px solid #e1ecee}summary{display:flex;justify-content:space-between;padding:12px 0;cursor:pointer}
+summary b{font-variant-numeric:tabular-nums}.body{padding-bottom:12px}p{margin:6px 0;color:#4d6b72}
+</style></head><body>
+<h1>Water tank control</h1>
+<section><h2>Tank</h2><p id="status">Connecting...</p>
+<div class="row"><button class="main" id="fill" onclick="go('/manual/fill')">Fill tank</button>
+<button class="main" id="drain" onclick="go('/manual/drain')">Drain tank</button></div>
+<div class="row"><button class="stop" onclick="go('/manual/stop')">Stop</button></div>
+<p>Fill stops when water is detected or after 30 s. Drain stops after 60 s.</p></section>
+<section><h2>Sensors</h2><p>Tap a sensor to calibrate it.</p><div id="sensors"></div></section>
+<section><details style="border:0"><summary>Individual relays</summary><div id="relays"></div></details></section>
+<script>
+const $=id=>document.getElementById(id);
+// key, name, unit, calibration path, state key, done key, step 1, step 2
+const CAL=[['do','Dissolved oxygen','mg/L','do','do','do',['setzero','Save zero oxygen'],['set100','Save open air']],
+['ph','pH','','ph','ph','ph',['set686','Save pH 6.86'],['set401','Save pH 4.01']],
+['tds','TDS','ppm','tds','tds','tds',['set15ppt','Save 15 ppt'],['set25ppt','Save 25 ppt']],
+['turbidity','Turbidity','NTU','turbidity','turb','turbidity',['setzero','Save 0 NTU'],['set1000','Save 1000 NTU']]];
+const btn=(url,text)=>'<button onclick="go(\''+url+'\')">'+text+'</button>';
+const row=(key,name,body)=>'<details><summary>'+name+'<b id="v_'+key+'">--</b></summary><div class="body">'+body+'</div></details>';
+$('sensors').innerHTML=CAL.map(c=>row(c[0],c[1],'<p id="s_'+c[0]+'"></p><div id="b_'+c[0]+'"></div>')).join('')
++row('temp','Temperature','<p>No calibration needed.</p>')
++row('weight','Weight','<p>Factor: <span id="factor">--</span></p>'+btn('/cal/weight/tare','Tare')
++[-1000,-100,-10,-1,1,10,100,1000].map(n=>btn('/cal/weight/adjust?delta='+n,(n>0?'+':'')+n)).join(''))
++row('water_level','Water level distance',btn('/cal/water/empty','Save as empty')+btn('/cal/water/full','Save as full'));
+$('relays').innerHTML=['Sensor power 1','Sensor power 2','Sensor power 3','Water pump','Drain valve']
+.map((n,i)=>'<div class="row"><span style="flex:1">'+n+'</span>'+btn('/relay/control?relay='+(i+1)+'&state=1','On')+btn('/relay/control?relay='+(i+1)+'&state=0','Off')+'</div>').join('');
+let note='',shown={};
+async function go(url){
+  try{const r=await(await fetch(url)).json();note=r.message||r.error||'';}catch(e){note='No reply from the ESP32.';}
+  refresh();
+}
+async function refresh(){
+  let d;
+  try{d=await(await fetch('/sensor/values')).json();}catch(e){$('status').textContent='No reply from the ESP32.';return;}
+  const mode=['Idle','Filling','Draining'][d.manual];
+  $('status').textContent=(d.testing?'Test running':mode)+'. Water '+(d.water?'detected':'not detected')+'.'+(note?' Last: '+note:'');
+  $('fill').disabled=$('drain').disabled=d.testing;
+  const units={temp:'°C',weight:'g',water_level:'cm'};CAL.forEach(c=>units[c[0]]=c[2]);
+  for(const k in units)$('v_'+k).textContent=d[k]==='--'?'Not connected':d[k]+' '+units[k];
+  $('factor').textContent=d.cal_factor;
+  CAL.forEach(([key,,,path,sk,dk,one,two])=>{
+    const step=d[sk+'_cal_state'],done=d[dk+'_calibrated'],base='/cal/'+path+'/';
+    $('s_'+key).textContent=step?'Step '+step+' of 2':done?'Calibrated':'Not calibrated';
+    if(shown[key]===step)return;
+    shown[key]=step;
+    const next=step===1?one:two;
+    $('b_'+key).innerHTML=step?btn(base+next[0],next[1])+btn(base+'cancel','Cancel'):btn(base+'start','Start calibration')+btn(base+'reset','Reset');
+  });
+}
+refresh();setInterval(refresh,1000);
+</script></body></html>)html";
+
+// Sends the control panel page
 void sendHTML() {
-  String html = "<!DOCTYPE html><html><head>";
-  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-  html += "<title>ESP32 Control Panel</title>";
-  html += "<style>";
-  html += "body{font-family:Arial;margin:20px;background:#f0f0f0;}";
-  html += ".container{max-width:800px;margin:auto;}";
-  html += ".card{background:white;padding:20px;margin:10px 0;border-radius:10px;box-shadow:0 2px 5px rgba(0,0,0,0.1);}";
-  html += "button{background:#007bff;color:white;border:none;padding:10px 20px;margin:5px;border-radius:5px;cursor:pointer;}";
-  html += "button:hover{background:#0056b3;}";
-  html += ".btn-on{background:#28a745;}";
-  html += ".btn-on:hover{background:#218838;}";
-  html += ".btn-off{background:#dc3545;}";
-  html += ".btn-off:hover{background:#c82333;}";
-  html += ".btn-success{background:#28a745;}";
-  html += ".btn-danger{background:#dc3545;}";
-  html += ".btn-secondary{background:#6c757d;}";
-  html += ".cal-step{background:#e9ecef;padding:15px;border-radius:5px;margin-top:10px;text-align:center;}";
-  html += ".reading{font-size:20px;font-weight:bold;text-align:center;margin:10px 0;}";
-  html += ".connected{color:green;}.disconnected{color:red;}";
-  html += "table{width:100%;}td{padding:8px;}";
-  html += ".relay-row{display:flex;align-items:center;justify-content:space-between;margin:10px 0;padding:10px;background:#f8f9fa;border-radius:5px;}";
-  html += ".relay-name{font-weight:bold;width:150px;}";
-  html += ".relay-desc{color:#666;flex:1;}";
-  html += ".factor-buttons{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:15px 0;}";
-  html += ".factor-btn{background:#17a2b8;min-width:70px;}";
-  html += "</style></head><body>";
-  html += "<div class='container'><h2>ESP32 Control Panel</h2>";
-
-  html += "<div class='card'><h3>🔌 Relay Controls</h3>";
-
-  html += "<div class='relay-row'><span class='relay-name'>Relay 1</span><span class='relay-desc'>Sensor 1 Power</span>";
-  html += "<button class='btn-on' onclick='controlRelay(1,1)'>ON</button>";
-  html += "<button class='btn-off' onclick='controlRelay(1,0)'>OFF</button></div>";
-
-  html += "<div class='relay-row'><span class='relay-name'>Relay 2</span><span class='relay-desc'>Sensor 2 Power</span>";
-  html += "<button class='btn-on' onclick='controlRelay(2,1)'>ON</button>";
-  html += "<button class='btn-off' onclick='controlRelay(2,0)'>OFF</button></div>";
-
-  html += "<div class='relay-row'><span class='relay-name'>Relay 3</span><span class='relay-desc'>Sensor 3 Power</span>";
-  html += "<button class='btn-on' onclick='controlRelay(3,1)'>ON</button>";
-  html += "<button class='btn-off' onclick='controlRelay(3,0)'>OFF</button></div>";
-
-  html += "<div class='relay-row'><span class='relay-name'>Relay 4</span><span class='relay-desc'>Water Pump</span>";
-  html += "<button class='btn-on' onclick='controlRelay(4,1)'>ON</button>";
-  html += "<button class='btn-off' onclick='controlRelay(4,0)'>OFF</button></div>";
-
-  html += "<div class='relay-row'><span class='relay-name'>Relay 5</span><span class='relay-desc'>Solenoid Valve (Drain)</span>";
-  html += "<button class='btn-on' onclick='controlRelay(5,1)'>ON</button>";
-  html += "<button class='btn-off' onclick='controlRelay(5,0)'>OFF</button></div>";
-
-  html += "</div>";
-
-  html += "<div class='card'><h3>📡 Sensor Status</h3><div id='sensorStatus'></div></div>";
-  html += "<div class='card'><h3>🌊 DO Sensor</h3><div class='reading'>DO: <span id='doCurrent'>--</span> mg/L | Temp: <span id='tempCurrent'>--</span>°C</div><div id='doCalStep'></div></div>";
-  html += "<div class='card'><h3>🧪 pH Sensor</h3><div class='reading'>pH: <span id='phCurrent'>--</span></div><div id='phCalStep'></div></div>";
-  html += "<div class='card'><h3>💧 TDS Sensor</h3><div class='reading'>TDS: <span id='tdsCurrent'>--</span> ppm</div><div id='tdsCalStep'></div></div>";
-  html += "<div class='card'><h3>🌊 Turbidity Sensor</h3><div class='reading'>Turbidity: <span id='turbCurrent'>--</span> NTU</div><div id='turbCalStep'></div></div>";
-
-  html += "<div class='card'><h3>⚖️ Load Cell</h3>";
-  html += "<div class='reading'>Weight: <span id='weightCurrent'>--</span> g</div>";
-  html += "<div style='text-align:center;margin:10px 0;'><button class='btn-secondary' onclick='sendCommand(\"/cal/weight/tare\")'>⚖️ Tare (Zero)</button></div>";
-  html += "<div class='factor-buttons'>";
-  html += "<button class='factor-btn' onclick='adjustFactor(-1000)'>-1000</button>";
-  html += "<button class='factor-btn' onclick='adjustFactor(-100)'>-100</button>";
-  html += "<button class='factor-btn' onclick='adjustFactor(-10)'>-10</button>";
-  html += "<button class='factor-btn' onclick='adjustFactor(-1)'>-1</button>";
-  html += "<button class='factor-btn' onclick='adjustFactor(1)'>+1</button>";
-  html += "<button class='factor-btn' onclick='adjustFactor(10)'>+10</button>";
-  html += "<button class='factor-btn' onclick='adjustFactor(100)'>+100</button>";
-  html += "<button class='factor-btn' onclick='adjustFactor(1000)'>+1000</button>";
-  html += "</div><div>Current Factor: <strong id='currentFactor'>--</strong></div>";
-  html += "<div style='font-size:12px;color:#666;margin-top:10px;'>💡 Tip: Place a known weight, adjust until reading matches</div></div>";
-
-  html += "<div class='card'><h3>📏 Water Level</h3>";
-  html += "<p>Current: <span id='wlCurrent'>--</span> cm</p>";
-  html += "<button onclick='sendCommand(\"/cal/water/empty\")'>Set Empty Level</button>";
-  html += "<button onclick='sendCommand(\"/cal/water/full\")'>Set Full Level</button></div></div>";
-
-  html += "<script>";
-  html += "let lastDoState=-1,lastPhState=-1,lastTdsState=-1,lastTurbState=-1;";
-  html += "async function controlRelay(relay,state){let resp=await fetch('/relay/control?relay='+relay+'&state='+state);let data=await resp.json();alert(data.message);}";
-  html += "async function sendCommand(url){await fetch(url);updateAll();}";
-  html += "async function adjustFactor(delta){await fetch('/cal/weight/adjust?delta='+delta);updateAll();}";
-  html += "async function updateAll(){try{";
-  html += "let resp=await fetch('/sensor/values');let data=await resp.json();";
-  html += "document.getElementById('doCurrent').innerHTML=data.do;";
-  html += "document.getElementById('tempCurrent').innerHTML=data.temp;";
-  html += "document.getElementById('phCurrent').innerHTML=data.ph;";
-  html += "document.getElementById('tdsCurrent').innerHTML=data.tds;";
-  html += "document.getElementById('turbCurrent').innerHTML=data.turbidity;";
-  html += "document.getElementById('weightCurrent').innerHTML=data.weight;";
-  html += "document.getElementById('wlCurrent').innerHTML=data.water_level;";
-  html += "document.getElementById('currentFactor').innerHTML=data.cal_factor;";
-  html += "let s='</table>';";
-  html += "s+='<tr><td>DO:</td><td>'+(data.do==='--'?'❌ Not Connected':'✅ Connected')+'</td><td>'+(data.do_calibrated==='true'?'Calibrated':'Uncalibrated')+'</td></tr>';";
-  html += "s+='<tr><td>pH:</td><td>'+(data.ph==='--'?'❌ Not Connected':'✅ Connected')+'</td><td>'+(data.ph_calibrated==='true'?'Calibrated':'Uncalibrated')+'</td></tr>';";
-  html += "s+='<tr><td>TDS:</td><td>'+(data.tds==='--'?'❌ Not Connected':'✅ Connected')+'</td><td>'+(data.tds_calibrated==='true'?'Calibrated':'Uncalibrated')+'</td></tr>';";
-  html += "s+='<tr><td>Turbidity:</td><td>'+(data.turbidity==='--'?'❌ Not Connected':'✅ Connected')+'</td><td>'+(data.turbidity_calibrated==='true'?'Calibrated':'Uncalibrated')+'</td></tr>';";
-  html += "s+='<tr><td>Load Cell:</td><td>'+(data.weight==='--'?'❌ Not Connected':'✅ Connected')+'</td><td>Factor: '+data.cal_factor+'</td></tr>';";
-  html += "s+='</table>';document.getElementById('sensorStatus').innerHTML=s;";
-  html += "let ds=parseInt(data.do_cal_state);if(ds!==lastDoState){";
-  html += "if(ds===1)document.getElementById('doCalStep').innerHTML='<div class=\"cal-step\"><h4>Step 1/2: Set ZERO Point</h4><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/do/setzero\\')\">Set Zero</button><button onclick=\"sendCommand(\\'/cal/do/cancel\\')\">Cancel</button></div>';";
-  html += "else if(ds===2)document.getElementById('doCalStep').innerHTML='<div class=\"cal-step\"><h4>Step 2/2: Set 100% Point</h4><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/do/set100\\')\">Set 100%</button><button onclick=\"sendCommand(\\'/cal/do/cancel\\')\">Cancel</button></div>';";
-  html += "else document.getElementById('doCalStep').innerHTML='<div><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/do/start\\')\">Start DO Cal</button><button onclick=\"sendCommand(\\'/cal/do/reset\\')\">Reset</button></div>';";
-  html += "lastDoState=ds;}";
-  html += "let ps=parseInt(data.ph_cal_state);if(ps!==lastPhState){";
-  html += "if(ps===1)document.getElementById('phCalStep').innerHTML='<div class=\"cal-step\"><h4>Step 1/2: Set pH 6.86</h4><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/ph/set686\\')\">Set pH 6.86</button><button onclick=\"sendCommand(\\'/cal/ph/cancel\\')\">Cancel</button></div>';";
-  html += "else if(ps===2)document.getElementById('phCalStep').innerHTML='<div class=\"cal-step\"><h4>Step 2/2: Set pH 4.01</h4><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/ph/set401\\')\">Set pH 4.01</button><button onclick=\"sendCommand(\\'/cal/ph/cancel\\')\">Cancel</button></div>';";
-  html += "else document.getElementById('phCalStep').innerHTML='<div><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/ph/start\\')\">Start pH Cal</button><button onclick=\"sendCommand(\\'/cal/ph/reset\\')\">Reset</button></div>';";
-  html += "lastPhState=ps;}";
-  html += "let ts=parseInt(data.tds_cal_state);if(ts!==lastTdsState){";
-  html += "if(ts===1)document.getElementById('tdsCalStep').innerHTML='<div class=\"cal-step\"><h4>Step 1/2: Set 15ppt (15000 ppm)</h4><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/tds/set15ppt\\')\">Set 15ppt</button><button onclick=\"sendCommand(\\'/cal/tds/cancel\\')\">Cancel</button></div>';";
-  html += "else if(ts===2)document.getElementById('tdsCalStep').innerHTML='<div class=\"cal-step\"><h4>Step 2/2: Set 25ppt (25000 ppm)</h4><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/tds/set25ppt\\')\">Set 25ppt</button><button onclick=\"sendCommand(\\'/cal/tds/cancel\\')\">Cancel</button></div>';";
-  html += "else document.getElementById('tdsCalStep').innerHTML='<div><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/tds/start\\')\">Start TDS Cal</button><button onclick=\"sendCommand(\\'/cal/tds/reset\\')\">Reset</button></div>';";
-  html += "lastTdsState=ts;}";
-  html += "let us=parseInt(data.turb_cal_state);if(us!==lastTurbState){";
-  html += "if(us===1)document.getElementById('turbCalStep').innerHTML='<div class=\"cal-step\"><h4>Step 1/2: Set 0 NTU</h4><p>Place in DISTILLED WATER</p><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/turbidity/setzero\\')\">Set 0 NTU</button><button onclick=\"sendCommand(\\'/cal/turbidity/cancel\\')\">Cancel</button></div>';";
-  html += "else if(us===2)document.getElementById('turbCalStep').innerHTML='<div class=\"cal-step\"><h4>Step 2/2: Set 1000 NTU</h4><p>Place in 1000 NTU STANDARD</p><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/turbidity/set1000\\')\">Set 1000 NTU</button><button onclick=\"sendCommand(\\'/cal/turbidity/cancel\\')\">Cancel</button></div>';";
-  html += "else document.getElementById('turbCalStep').innerHTML='<div><button class=\"btn-success\" onclick=\"sendCommand(\\'/cal/turbidity/start\\')\">Start Turbidity Cal</button><button onclick=\"sendCommand(\\'/cal/turbidity/reset\\')\">Reset</button></div>';";
-  html += "lastTurbState=us;}";
-  html += "}catch(e){}}";
-  html += "setInterval(updateAll,500);updateAll();";
-  html += "</script></body></html>";
-
-  espServer.send(200, "text/html", html);
+  espServer.send_P(200, "text/html", PANEL_HTML);
 }
 
 // HTTP endpoints used by the calibration page
 void setupCalibrationRoutes() {
   espServer.on("/", sendHTML);
+
+  espServer.on("/manual/fill", []() { espServer.send(200, "application/json", String("{\"message\":\"") + startManual(MANUAL_FILL) + "\"}"); });
+  espServer.on("/manual/drain", []() { espServer.send(200, "application/json", String("{\"message\":\"") + startManual(MANUAL_DRAIN) + "\"}"); });
+  espServer.on("/manual/stop", []() { stopManual(); espServer.send(200, "application/json", "{\"message\":\"Stopped\"}"); });
 
   espServer.on("/relay/control", []() {
     if (espServer.hasArg("relay") && espServer.hasArg("state")) {
@@ -880,6 +860,9 @@ void setupCalibrationRoutes() {
     json += "\"temp\":" + String(sensors.temp_ok ? String(sensors.temperature, 1) : "\"--\"") + ",";
     json += "\"weight\":" + String(sensors.loadcell_ok ? String(sensors.weight, 1) : "\"--\"") + ",";
     json += "\"water_level\":" + String(sensors.waterlevel_ok ? String(sensors.water_level_cm, 1) : "\"--\"") + ",";
+    json += "\"manual\":" + String((int)manual_mode) + ",";
+    json += "\"testing\":" + String(state != IDLE ? "true" : "false") + ",";
+    json += "\"water\":" + String(sensors.water_detected ? "true" : "false") + ",";
     json += "\"cal_factor\":" + String(cal_factor);
     json += "}";
     espServer.send(200, "application/json", json);
@@ -1017,5 +1000,6 @@ void loop() {
   if (now - last_send >= 2000) { sendSensorData(); last_send = now; }
   if (now - last_check >= 5000) { checkConnections(); last_check = now; }
 
+  updateManual();
   delay(1);
 }
