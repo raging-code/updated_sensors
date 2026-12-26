@@ -86,9 +86,9 @@
             <div class="col-md-6 col-lg-4">
                 <div class="card h-100">
                     <div class="card-body text-center">
-                        <h5>🧪 Ammonium</h5>
-                        <div class="sensor-value" id="nh4Val">--</div>
-                        <small>mg/L</small>
+                        <h5>⚗️ Alkalinity (est.)</h5>
+                        <div class="sensor-value" id="alkVal">--</div>
+                        <small>mg/L as CaCO₃, estimated</small>
                     </div>
                 </div>
             </div>
@@ -405,13 +405,13 @@
                 document.getElementById('turbVal').className = 'sensor-value';
             }
             
-            // Ammonium
-            if (data.ammonium === -1) {
-                document.getElementById('nh4Val').innerHTML = '--';
-                document.getElementById('nh4Val').className = 'sensor-value sensor-value--';
+            // Alkalinity (estimated)
+            if (data.alkalinity_est == null || data.alkalinity_est === -1) {
+                document.getElementById('alkVal').innerHTML = '--';
+                document.getElementById('alkVal').className = 'sensor-value sensor-value--';
             } else {
-                document.getElementById('nh4Val').innerHTML = data.ammonium.toFixed(2);
-                document.getElementById('nh4Val').className = 'sensor-value';
+                document.getElementById('alkVal').innerHTML = data.alkalinity_est.toFixed(0);
+                document.getElementById('alkVal').className = 'sensor-value';
             }
             
             // Weight
@@ -447,7 +447,7 @@
             
             let html = '<div class="table-responsive"><table class="table table-sm table-hover">';
             html += '<thead class="table-dark"><tr>';
-            html += '<th>Time</th><th>DO (mg/L)</th><th>Temp (°C)</th><th>pH</th><th>TDS (ppm)</th><th>Turb (NTU)</th><th>NH₄⁺ (mg/L)</th><th>Weight (g)</th><th>Water (cm)</th>';
+            html += '<th>Time</th><th>DO (mg/L)</th><th>Temp (°C)</th><th>pH</th><th>TDS (ppm)</th><th>Turb (NTU)</th><th>Alk. est. (mg/L)</th><th>Weight (g)</th><th>Water (cm)</th>';
             html += '</tr></thead><tbody>';
             
             records.forEach(rec => {
@@ -460,7 +460,7 @@
                 let phVal = rec.ph === -1 ? '--' : rec.ph.toFixed(2);
                 let tdsVal = rec.tds === -1 ? '--' : Math.round(rec.tds);
                 let turbVal = rec.turbidity === -1 ? '--' : Math.round(rec.turbidity);
-                let nh4Val = rec.ammonium === -1 ? '--' : rec.ammonium.toFixed(2);
+                let alkVal = rec.alkalinity_est == null || rec.alkalinity_est === -1 ? '--' : rec.alkalinity_est.toFixed(0);
                 let weightVal = rec.weight === -1 ? '--' : rec.weight.toFixed(1);
                 let wlVal = rec.water_level === -1 ? '--' : rec.water_level.toFixed(1);
                 
@@ -471,7 +471,7 @@
                     <td>${phVal}</td>
                     <td>${tdsVal}</td>
                     <td>${turbVal}</td>
-                    <td>${nh4Val}</td>
+                    <td>${alkVal}</td>
                     <td>${weightVal}</td>
                     <td>${wlVal}</td>
                 </tr>`;

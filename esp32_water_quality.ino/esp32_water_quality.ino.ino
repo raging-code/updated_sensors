@@ -49,6 +49,7 @@ struct {
   float ph_value = 0.0;
   float tds_value = 0.0;
   float turbidity = 0.0;
+  float alkalinity_est = -1.0;
   float weight = 0.0;
   float water_level_cm = 0.0;
   bool water_detected = false;
@@ -157,6 +158,18 @@ float adcToTDS(int adc, float tempC) {
   }
   float tds_raw = 15000.0 + (adc - tds_15ppt_raw) * (25000.0 - 15000.0) / (tds_25ppt_raw - tds_15ppt_raw);
   return constrain(tds_raw, 0.0, 50000.0);
+}
+
+// ========== Alkalinity ESTIMATE (not a measurement) ==========
+// mg/L as CaCO3, assuming brackish water that behaves like diluted seawater
+// (about 115 mg/L at 35000 ppm). To calibrate to your water, measure with an
+// alkalinity test kit and set ALK_PER_TDS = kit result / TDS reading.
+const float ALK_PER_TDS = 115.0 / 35000.0;
+
+float estimateAlkalinity() {
+  if (!sensors.tds_ok || !sensors.ph_ok || !sensors.temp_ok || !tds_calibrated) return -1.0;
+  if (sensors.ph_value <= 4.5) return 0.0;  // no alkalinity left below pH 4.5
+  return sensors.tds_value * ALK_PER_TDS;
 }
 
 // ========== DO Calibration ==========
@@ -424,6 +437,7 @@ void sendSensorData() {
   json += "\"ph\":" + String(sensors.ph_ok ? sensors.ph_value : -1, 2) + ",";
   json += "\"tds\":" + String(sensors.tds_ok ? sensors.tds_value : -1, 0) + ",";
   json += "\"turbidity\":" + String(sensors.turbidity_ok ? sensors.turbidity : -1, 0) + ",";
+  json += "\"alkalinity_est\":" + String(sensors.alkalinity_est, 1) + ",";
   json += "\"weight\":" + String(sensors.loadcell_ok ? sensors.weight : -1, 2) + ",";
   json += "\"water_level\":" + String(sensors.waterlevel_ok ? sensors.water_level_cm : -1, 1) + ",";
   json += "\"water_percent\":" + String(getWaterPercent(), 1) + ",";
@@ -595,6 +609,7 @@ void updateSensors() {
   sensors.ph_value = readPH();
   sensors.tds_value = readTDS();
   sensors.turbidity = readTurbidity();
+  sensors.alkalinity_est = estimateAlkalinity();
   sensors.weight = readWeight();
   
   if (sensors.waterlevel_ok) {

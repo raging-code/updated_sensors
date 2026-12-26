@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 # Global sensor data storage
 current_sensors = {
     'do': -1, 'temperature': -1, 'compensated_do': -1, 'ph': -1,
-    'tds': -1, 'turbidity': -1, 'ammonium': -1, 'weight': -1,
+    'tds': -1, 'turbidity': -1, 'alkalinity_est': -1, 'weight': -1,
     'water_level': -1, 'water_percent': 0, 'water_detected': False,
     'test_state': 0
 }

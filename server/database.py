@@ -16,11 +16,15 @@ def init_db():
         ph_value REAL,
         tds_value REAL,
         turbidity REAL,
-        ammonium REAL,
+        alkalinity_est REAL,
         weight REAL,
         water_level_cm REAL,
         water_percent REAL
     )''')
+
+    columns = [row[1] for row in c.execute('PRAGMA table_info(test_records)')]
+    if 'alkalinity_est' not in columns:
+        c.execute('ALTER TABLE test_records ADD COLUMN alkalinity_est REAL')
     
     conn.commit()
     conn.close()
@@ -33,12 +37,12 @@ def save_test_record(data):
     
     c.execute('''INSERT INTO test_records 
         (timestamp, do_value, temperature, compensated_do, ph_value, 
-         tds_value, turbidity, ammonium, weight, water_level_cm, water_percent)
+         tds_value, turbidity, alkalinity_est, weight, water_level_cm, water_percent)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
         (timestamp, data.get('do', 0), data.get('temperature', 0),
          data.get('compensated_do', 0), data.get('ph', 0),
          data.get('tds', 0), data.get('turbidity', 0),
-         data.get('ammonium', 0), data.get('weight', 0),
+         data.get('alkalinity_est', -1), data.get('weight', 0),
          data.get('water_level', 0), data.get('water_percent', 0)))
     
     conn.commit()
@@ -48,7 +52,7 @@ def get_last_5_records():
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute('''SELECT timestamp, do_value, temperature, ph_value, 
-                        tds_value, turbidity, ammonium, weight, water_level_cm
+                        tds_value, turbidity, alkalinity_est, weight, water_level_cm
                  FROM test_records ORDER BY timestamp DESC LIMIT 5''')
     rows = c.fetchall()
     conn.close()
@@ -62,7 +66,7 @@ def get_last_5_records():
             'ph': row[3],
             'tds': row[4],
             'turbidity': row[5],
-            'ammonium': row[6],
+            'alkalinity_est': row[6],
             'weight': row[7],
             'water_level': row[8]
         })
