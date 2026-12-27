@@ -1,25 +1,35 @@
 // Water quality monitor (ESP32).
-// Reads the sensors, runs the automated test sequence, serves a calibration
-// page on port 80 and streams readings to the PC server over WebSocket.
+// Reads the sensors, runs the automated test sequence and serves a control
+// and calibration page on port 80.
 #include <WiFi.h>
-#include <WebSocketsClient.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include <HX711.h>
 #include <Preferences.h>
 #include <WebServer.h>
+#include <PubSubClient.h>
 
-// ---- WiFi and server settings: edit these for your network ----
+// ---- WiFi settings: edit these for your network ----
 const char* ssid = "HUAWEI-z3UH";
 const char* password = "NargatanFMLY";
 
-// IPv4 address and port of the PC running server/main.py
-const char* pc_server = "192.168.18.8";
-const int pc_websocket_port = 8080;
+// ================= RABBITMQ CONFIGURATION =================
+const char* MQTT_SERVER = "192.168.0.148";   // Server IP address: edit only this
+const int MQTT_PORT = 1883;
 
+const char* MQTT_USERNAME = "rabbitmq";
+const char* MQTT_PASSWORD = "rabbitmq";
+const char* MQTT_TOPIC = "crab/sensor";
+
+// ================= OBJECTS =================
 WebServer espServer(80);
-WebSocketsClient webSocket;
 Preferences preferences;
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+
+const unsigned long PUBLISH_INTERVAL = 2000;  // ms between RabbitMQ messages
+unsigned long previousMillis = 0;
+const unsigned long RECONNECT_INTERVAL = 5000;  // ms between connection attempts
+unsigned long last_reconnect = 0;
 
 // ---- Pins ----
 // Relays are active LOW: LOW turns them on.
@@ -35,26 +45,21 @@ Preferences preferences;
 #define TDS_PIN 34
 #define TURBIDITY_PIN 36
 #define ONE_WIRE_BUS 5
-#define LOADCELL_DOUT 25
-#define LOADCELL_SCK 26
 #define TRIG_PIN 18
 #define ECHO_PIN 19
 #define WATER_DETECT_PIN 39
 
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature ds18b20(&oneWire);
-HX711 scale;
 
 // Latest readings. The *_ok flags show whether each sensor is responding.
 struct {
   float do_value = 0.0;
   float temperature = 0.0;
-  float compensated_do = 0.0;
   float ph_value = 0.0;
   float tds_value = 0.0;
   float turbidity = 0.0;
   float alkalinity_est = -1.0;
-  float weight = 0.0;
   float water_level_cm = 0.0;
   bool water_detected = false;
 
@@ -63,7 +68,6 @@ struct {
   bool tds_ok = false;
   bool turbidity_ok = false;
   bool temp_ok = false;
-  bool loadcell_ok = false;
   bool waterlevel_ok = false;
 } sensors;
 
@@ -98,8 +102,7 @@ bool turb_cal_printing = false;
 enum TurbCalState { TURB_IDLE, TURB_WAITING_ZERO, TURB_WAITING_1000 };
 TurbCalState turb_cal_state = TURB_IDLE;
 
-// Load cell scale factor, tank distances (cm) and drain time (seconds)
-float cal_factor = -7050.0;
+// Tank distances (cm) and drain time (seconds)
 float empty_dist = 0.0, full_dist = 0.0;
 bool empty_cal = false, full_cal = false;
 int solenoid_time = 10;
@@ -107,8 +110,7 @@ int fill_level = 1000;  // raw ADC value where filling stops
 int water_raw = 0;      // latest raw reading from the sensor on GPIO 39
 
 // ---- Test sequence ----
-// Steps run in this order. The number sent as "test_state" is the position
-// in this list, starting at IDLE = 0.
+// Steps run in this order.
 enum TestState {
   IDLE, SENSOR_RELAY_ON, PUMP_ON, WAIT_WATER, STABILIZE, RECORD, SENSOR_RELAY_OFF, SOLENOID_ON, DONE
 };
@@ -124,16 +126,81 @@ const float PH_NEUTRAL = 2.5;
 const float PH_SLOPE_VAL = 0.18;
 
 // Timing and one-time status flags
-unsigned long last_data_send = 0;
 unsigned long last_temp_read = 0;
 bool temp_waiting = false;
 bool status_printed = false;
 
+// NOTE!: DONT EDIT THIS
+// ================= 2. RABBITMQ CONNECTION =================
+void connectRabbitMQ() {
+  while (!mqttClient.connected()) {
+    Serial.println("Connecting to RabbitMQ...");
+
+    if (mqttClient.connect(
+      "NODEMCU_CRAB_WATER_SENSORS",
+      MQTT_USERNAME,
+      MQTT_PASSWORD
+    )) {
+      Serial.println("RabbitMQ Connected!");
+    } else {
+      Serial.print("Connection Failed. State: ");
+      Serial.println(mqttClient.state());
+    }
+  }
+}
+
+// NOTE!: DONT EDIT THIS, Follow what the parameters needed!
+// ================= 4. RABBITMQ SENDING =================
+void rabbitMQSending(
+  float temperature,
+  float ph,
+  float salinity,
+  float ammonia,
+  float turbidity,
+  float dissolvedOxygen
+) {
+  char payload[350];
+
+  snprintf(
+    payload,
+    sizeof(payload),
+    "{\"temperature\":%.2f,\"ph\":%.2f,\"salinity\":%.2f,\"ammonia\":%.3f,\"turbidity\":%.2f,\"dissolved_oxygen\":%.2f}",
+    temperature,
+    ph,
+    salinity,
+    ammonia,
+    turbidity,
+    dissolvedOxygen
+  );
+
+  Serial.printf(
+    "==============================\n"
+    "Temperature: %.2f C\n"
+    "pH: %.2f\n"
+    "Salinity: %.2f ppt\n"
+    "Ammonia: %.3f mg/L\n"
+    "Turbidity: %.2f NTU\n"
+    "Dissolved Oxygen: %.2f mg/L\n"
+    "Publishing: %s\n",
+    temperature,
+    ph,
+    salinity,
+    ammonia,
+    turbidity,
+    dissolvedOxygen,
+    payload
+  );
+
+  if (mqttClient.publish(MQTT_TOPIC, payload)) {
+    Serial.println("RabbitMQ: Message Sent!");
+  } else {
+    Serial.println("RabbitMQ: Publish Failed!");
+  }
+}
+
 // Declared early because they are used before they are defined
 void allSensorRelays(bool on);
 void setRelay(int relay, bool on);
-void sendSensorData();
-void cancelTest();
 
 // Reads the water sensor (average of 5) and compares it with the fill level
 void readWaterSensor() {
@@ -373,21 +440,6 @@ void resetTurbidityCalibration() {
   Serial.println("Turbidity calibration reset");
 }
 
-// ---- Load cell ----
-// Applies and saves a new scale factor
-void updateLoadCellFactor(float new_factor) {
-  cal_factor = new_factor;
-  preferences.putFloat("weight_factor", cal_factor);
-  scale.set_scale(cal_factor);
-  Serial.printf("Factor updated to: %.2f\n", cal_factor);
-}
-
-// Nudges the scale factor up or down
-void adjustLoadCellFactor(int delta) {
-  cal_factor += delta;
-  updateLoadCellFactor(cal_factor);
-}
-
 // ---- Sensor readings (return 0 when the sensor is not connected) ----
 // Dissolved oxygen in mg/L
 float readDO() {
@@ -425,12 +477,6 @@ float readTurbidity() {
   return constrain(5000 - ((adc * ADC_REF / ADC_MAX * DIV_RATIO) * 1125), 0.0, 4000.0);
 }
 
-// Weight in grams; keeps the last value if the HX711 is busy
-float readWeight() {
-  if (!sensors.loadcell_ok) return 0.0;
-  return scale.is_ready() ? scale.get_units(3) : sensors.weight;
-}
-
 // Distance to the water surface in cm (0 means no valid echo)
 float readUltrasonic() {
   digitalWrite(TRIG_PIN, LOW);
@@ -459,7 +505,6 @@ void checkConnections() {
   sensors.tds_ok = (analogRead(TDS_PIN) > 10 && analogRead(TDS_PIN) < 4090);
   sensors.turbidity_ok = (analogRead(TURBIDITY_PIN) > 10 && analogRead(TURBIDITY_PIN) < 4090);
   sensors.temp_ok = (ds18b20.getDeviceCount() > 0);
-  sensors.loadcell_ok = scale.is_ready();
   float test = readUltrasonic();
   sensors.waterlevel_ok = (test > 0 && test < 500);
   readWaterSensor();
@@ -471,28 +516,25 @@ void checkConnections() {
     Serial.printf("  TDS Sensor: %s\n", sensors.tds_ok ? "Connected" : "Not Connected");
     Serial.printf("  Turbidity Sensor: %s\n", sensors.turbidity_ok ? "Connected" : "Not Connected");
     Serial.printf("  Temperature: %s\n", sensors.temp_ok ? "Connected" : "Not Connected");
-    Serial.printf("  Load Cell: %s\n", sensors.loadcell_ok ? "Connected" : "Not Connected");
     status_printed = true;
   }
 }
 
-// Sends all readings to the server as JSON. -1 means unavailable.
-void sendSensorData() {
-  String json = "{";
-  json += "\"do\":" + String(sensors.do_ok ? sensors.do_value : -1, 2) + ",";
-  json += "\"temperature\":" + String(sensors.temp_ok ? sensors.temperature : -1, 2) + ",";
-  json += "\"compensated_do\":" + String(sensors.do_ok ? sensors.compensated_do : -1, 2) + ",";
-  json += "\"ph\":" + String(sensors.ph_ok ? sensors.ph_value : -1, 2) + ",";
-  json += "\"tds\":" + String(sensors.tds_ok ? sensors.tds_value : -1, 0) + ",";
-  json += "\"turbidity\":" + String(sensors.turbidity_ok ? sensors.turbidity : -1, 0) + ",";
-  json += "\"alkalinity_est\":" + String(sensors.alkalinity_est, 1) + ",";
-  json += "\"weight\":" + String(sensors.loadcell_ok ? sensors.weight : -1, 2) + ",";
-  json += "\"water_level\":" + String(sensors.waterlevel_ok ? sensors.water_level_cm : -1, 1) + ",";
-  json += "\"water_percent\":" + String(getWaterPercent(), 1) + ",";
-  json += "\"water_detected\":" + String(sensors.water_detected ? "true" : "false") + ",";
-  json += "\"test_state\":" + String(state);
-  json += "}";
-  webSocket.sendTXT(json);
+// Prints one reading, or "--" when the sensor is not available
+void printReading(const char* name, bool ok, float value, int decimals, const char* unit) {
+  Serial.printf("  %s: %s %s\n", name, ok ? String(value, decimals).c_str() : "--", unit);
+}
+
+// Prints all readings to the Serial Monitor
+void printReadings() {
+  printReading("DO", sensors.do_ok, sensors.do_value, 2, "mg/L");
+  printReading("Temperature", sensors.temp_ok, sensors.temperature, 2, "C");
+  printReading("pH", sensors.ph_ok, sensors.ph_value, 2, "");
+  printReading("TDS", sensors.tds_ok, sensors.tds_value, 0, "ppm");
+  printReading("Turbidity", sensors.turbidity_ok, sensors.turbidity, 0, "NTU");
+  printReading("Alkalinity (estimate)", sensors.alkalinity_est >= 0, sensors.alkalinity_est, 1, "mg/L");
+  printReading("Water level distance", sensors.waterlevel_ok, sensors.water_level_cm, 1, "cm");
+  printReading("Tank level", sensors.waterlevel_ok && empty_cal && full_cal, getWaterPercent(), 1, "%");
 }
 
 // Switches relay 1-5 (1-3 sensor power, 4 water pump, 5 drain solenoid)
@@ -581,8 +623,6 @@ void cancelTest() {
 
         state = IDLE;
 
-        webSocket.sendTXT("TEST_CANCELLED");
-
         Serial.println("✅ All systems stopped. Test cancelled.");
     } else {
         Serial.println("No active test to cancel.");
@@ -651,9 +691,8 @@ void updateTestMachine() {
 
     case RECORD:
       Serial.println("\n📊 Recording sensor data...");
-      sendSensorData();
-      webSocket.sendTXT("RECORD_READING");
-      printTestStep(7, "Display last 5 recordings on dashboard");
+      printReadings();
+      printTestStep(7, "Readings printed to Serial Monitor");
       state = SENSOR_RELAY_OFF;
       state_start = millis();
       break;
@@ -681,7 +720,6 @@ void updateTestMachine() {
         printTestStep(11, "Turn OFF Solenoid Valve Relay");
         setRelay(5, false);
         state = IDLE;
-        webSocket.sendTXT("TEST_COMPLETE");
         Serial.println("\n╔════════════════════════════════════════╗");
         Serial.println("║     TEST SEQUENCE COMPLETE!          ║");
         Serial.println("╚════════════════════════════════════════╝\n");
@@ -697,7 +735,6 @@ void updateSensors() {
   sensors.tds_value = readTDS();
   sensors.turbidity = readTurbidity();
   sensors.alkalinity_est = estimateAlkalinity();
-  sensors.weight = readWeight();
 
   if (sensors.waterlevel_ok) {
     sensors.water_level_cm = readUltrasonic();
@@ -740,31 +777,6 @@ void updateSensors() {
   }
 }
 
-// Handles commands coming from the PC server
-void wsEvent(WStype_t type, uint8_t* payload, size_t len) {
-  switch(type) {
-    case WStype_CONNECTED:
-      Serial.println("[WEBSOCKET] ✅ Connected to PC server");
-      break;
-    case WStype_DISCONNECTED:
-      Serial.println("[WEBSOCKET] ❌ Disconnected from PC server");
-      break;
-    case WStype_TEXT:
-      String msg = String((char*)payload);
-      Serial.printf("[WEBSOCKET] Received: %s\n", msg.c_str());
-      if (msg == "START_TEST") {
-        Serial.println("[WEBSOCKET] START_TEST command received!");
-        startTest();
-      } else if (msg == "CANCEL_TEST") {
-        Serial.println("[WEBSOCKET] CANCEL_TEST command received!");
-        cancelTest();
-      } else if (msg == "RECORD_READING") {
-        webSocket.sendTXT("RECORD_CONFIRM");
-      }
-      break;
-  }
-}
-
 // ---- Calibration web page (runs on the ESP32 itself) ----
 const char PANEL_HTML[] PROGMEM = R"html(<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Water tank control</title>
@@ -785,6 +797,9 @@ summary b{font-variant-numeric:tabular-nums}.body{padding-bottom:12px}p{margin:6
 <button class="main" id="drain" onclick="go('/manual/drain')">Drain tank</button></div>
 <div class="row"><button class="stop" onclick="go('/manual/stop')">Stop</button></div>
 <p>Fill stops at the fill level or after 30 s. Drain stops after the drain time.</p></section>
+<section><h2>Automated test</h2><div class="row"><button class="main" id="test" onclick="go('/test/start')">Start test</button>
+<button class="stop" id="canceltest" onclick="go('/test/cancel')">Cancel test</button></div>
+<p>Takes about 11 minutes. Results are printed on the Serial Monitor.</p></section>
 <section><h2>Fill and drain settings</h2>
 <p>Water sensor reading now: <b id="raw">--</b></p>
 <p><label>Stop filling at <input id="level" type="number" min="1" max="4095"></label>
@@ -804,8 +819,6 @@ const btn=(url,text)=>'<button onclick="go(\''+url+'\')">'+text+'</button>';
 const row=(key,name,body)=>'<details><summary>'+name+'<b id="v_'+key+'">--</b></summary><div class="body">'+body+'</div></details>';
 $('sensors').innerHTML=CAL.map(c=>row(c[0],c[1],'<p id="s_'+c[0]+'"></p><div id="b_'+c[0]+'"></div>')).join('')
 +row('temp','Temperature','<p>No calibration needed.</p>')
-+row('weight','Weight','<p>Factor: <span id="factor">--</span></p>'+btn('/cal/weight/tare','Tare')
-+[-1000,-100,-10,-1,1,10,100,1000].map(n=>btn('/cal/weight/adjust?delta='+n,(n>0?'+':'')+n)).join(''))
 +row('water_level','Water level distance',btn('/cal/water/empty','Save as empty')+btn('/cal/water/full','Save as full'));
 $('relays').innerHTML=['Sensor power 1','Sensor power 2','Sensor power 3','Water pump','Drain valve']
 .map((n,i)=>'<div class="row"><span style="flex:1">'+n+'</span>'+btn('/relay/control?relay='+(i+1)+'&state=1','On')+btn('/relay/control?relay='+(i+1)+'&state=0','Off')+'</div>').join('');
@@ -819,10 +832,9 @@ async function refresh(){
   try{d=await(await fetch('/sensor/values')).json();}catch(e){$('status').textContent='No reply from the ESP32.';return;}
   const mode=['Idle','Filling','Draining'][d.manual];
   $('status').textContent=(d.testing?'Test running':mode)+'. Water '+(d.water?'detected':'not detected')+'.'+(note?' Last: '+note:'');
-  $('fill').disabled=$('drain').disabled=d.testing;
-  const units={temp:'°C',weight:'g',water_level:'cm'};CAL.forEach(c=>units[c[0]]=c[2]);
+  $('fill').disabled=$('drain').disabled=$('test').disabled=d.testing;$('canceltest').disabled=!d.testing;
+  const units={temp:'°C',water_level:'cm'};CAL.forEach(c=>units[c[0]]=c[2]);
   for(const k in units)$('v_'+k).textContent=d[k]==='--'?'Not connected':d[k]+' '+units[k];
-  $('factor').textContent=d.cal_factor;
   $('raw').textContent=d.water_raw;
   if(!shown.settings){shown.settings=true;$('level').value=d.fill_level;$('secs').value=d.drain_time;}
   CAL.forEach(([key,,,path,sk,dk,one,two])=>{
@@ -863,6 +875,9 @@ void setupCalibrationRoutes() {
   });
   espServer.on("/manual/stop", []() { stopManual(); espServer.send(200, "application/json", "{\"message\":\"Stopped\"}"); });
 
+  espServer.on("/test/start", []() { startTest(); espServer.send(200, "application/json", "{\"message\":\"Test started\"}"); });
+  espServer.on("/test/cancel", []() { cancelTest(); espServer.send(200, "application/json", "{\"message\":\"Test cancelled\"}"); });
+
   espServer.on("/relay/control", []() {
     if (espServer.hasArg("relay") && espServer.hasArg("state")) {
       int relay = espServer.arg("relay").toInt();
@@ -889,15 +904,13 @@ void setupCalibrationRoutes() {
     json += "\"turb_cal_state\":" + String((int)turb_cal_state) + ",";
     json += "\"turbidity_calibrated\":" + String(turbidity_calibrated ? "true" : "false") + ",";
     json += "\"temp\":" + String(sensors.temp_ok ? String(sensors.temperature, 1) : "\"--\"") + ",";
-    json += "\"weight\":" + String(sensors.loadcell_ok ? String(sensors.weight, 1) : "\"--\"") + ",";
     json += "\"water_level\":" + String(sensors.waterlevel_ok ? String(sensors.water_level_cm, 1) : "\"--\"") + ",";
     json += "\"manual\":" + String((int)manual_mode) + ",";
     json += "\"testing\":" + String(state != IDLE ? "true" : "false") + ",";
     json += "\"water\":" + String(sensors.water_detected ? "true" : "false") + ",";
     json += "\"water_raw\":" + String(water_raw) + ",";
     json += "\"fill_level\":" + String(fill_level) + ",";
-    json += "\"drain_time\":" + String(solenoid_time) + ",";
-    json += "\"cal_factor\":" + String(cal_factor);
+    json += "\"drain_time\":" + String(solenoid_time);
     json += "}";
     espServer.send(200, "application/json", json);
   });
@@ -926,25 +939,11 @@ void setupCalibrationRoutes() {
   espServer.on("/cal/turbidity/cancel", []() { turb_cal_state = TURB_IDLE; turb_cal_printing = false; espServer.send(200, "application/json", "{\"message\":\"Cancelled\"}"); });
   espServer.on("/cal/turbidity/reset", []() { resetTurbidityCalibration(); espServer.send(200, "application/json", "{\"message\":\"Reset\"}"); });
 
-  espServer.on("/cal/weight/tare", []() { scale.tare(10); espServer.send(200, "application/json", "{\"message\":\"Tared\"}"); });
-  espServer.on("/cal/weight/adjust", []() {
-    if (espServer.hasArg("delta")) {
-      adjustLoadCellFactor(espServer.arg("delta").toInt());
-      espServer.send(200, "application/json", "{\"message\":\"Adjusted\",\"factor\":" + String(cal_factor) + "}");
-    }
-  });
-  espServer.on("/cal/weight/set", []() {
-    if (espServer.hasArg("factor")) {
-      updateLoadCellFactor(espServer.arg("factor").toFloat());
-      espServer.send(200, "application/json", "{\"message\":\"Set\",\"factor\":" + String(cal_factor) + "}");
-    }
-  });
-
   espServer.on("/cal/water/empty", []() { empty_dist = sensors.water_level_cm; empty_cal = true; preferences.putFloat("empty_dist", empty_dist); espServer.send(200, "application/json", "{\"message\":\"Empty level set\"}"); });
   espServer.on("/cal/water/full", []() { full_dist = sensors.water_level_cm; full_cal = true; preferences.putFloat("full_dist", full_dist); espServer.send(200, "application/json", "{\"message\":\"Full level set\"}"); });
 }
 
-// Runs once: pins, saved calibration, sensors, WiFi, web server, WebSocket
+// Runs once: pins, saved calibration, sensors, WiFi, web server
 void setup() {
   Serial.begin(115200);
   delay(1000);
@@ -988,7 +987,6 @@ void setup() {
   turbidity_1000_raw = preferences.getFloat("turbidity_1000_raw", 0.0);
   turbidity_calibrated = preferences.getBool("turbidity_calibrated", false);
 
-  cal_factor = preferences.getFloat("weight_factor", -7050.0);
   empty_dist = preferences.getFloat("empty_dist", 0.0);
   full_dist = preferences.getFloat("full_dist", 0.0);
   solenoid_time = preferences.getInt("solenoid_time", 10);
@@ -997,9 +995,6 @@ void setup() {
   if (empty_dist > 0 && full_dist > 0) { empty_cal = true; full_cal = true; }
 
   ds18b20.begin();
-  scale.begin(LOADCELL_DOUT, LOADCELL_SCK);
-  scale.set_scale(cal_factor);
-  scale.tare(10);
 
   Serial.print("[WIFI] Connecting");
   WiFi.begin(ssid, password);
@@ -1013,28 +1008,67 @@ void setup() {
   Serial.print("[WEB] http://");
   Serial.println(WiFi.localIP());
 
-  webSocket.begin(pc_server, pc_websocket_port, "/esp32");
-  webSocket.onEvent(wsEvent);
-  webSocket.setReconnectInterval(5000);
+  mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
+  mqttClient.setSocketTimeout(2);  // seconds; loop() makes the connection
 
   checkConnections();
   Serial.println("\n✅ System Ready!");
   Serial.println("Waiting for commands...\n");
 }
 
+// True while an automatic fill or drain is running and must be stopped on time
+bool waterMoving() {
+  return manual_mode != MANUAL_OFF || state == PUMP_ON || state == WAIT_WATER
+      || state == SOLENOID_ON || state == DONE;
+}
+
+// Keeps RabbitMQ connected. Used instead of connectRabbitMQ(), which retries
+// forever and would stop loop() from turning off the pump and drain valve.
+// One attempt can still block for a few seconds, so none is made while water moves.
+void updateRabbitMQ() {
+  if (mqttClient.connected()) { mqttClient.loop(); return; }
+  if (waterMoving() || WiFi.status() != WL_CONNECTED) return;
+  if (millis() - last_reconnect < RECONNECT_INTERVAL) return;
+
+  Serial.println("Connecting to RabbitMQ...");
+  if (mqttClient.connect("NODEMCU_CRAB_WATER_SENSORS", MQTT_USERNAME, MQTT_PASSWORD)) {
+    Serial.println("RabbitMQ Connected!");
+  } else {
+    Serial.printf("RabbitMQ connection failed. State: %d\n", mqttClient.state());
+  }
+  last_reconnect = millis();
+}
+
 // Each task runs on its own interval, so none of them needs a long delay
 void loop() {
   espServer.handleClient();
-  webSocket.loop();
 
-  static unsigned long last_state = 0, last_sensor = 0, last_send = 0, last_check = 0;
+  static unsigned long last_state = 0, last_sensor = 0, last_check = 0;
   unsigned long now = millis();
+
+  updateRabbitMQ();
 
   if (now - last_state >= 50) { updateTestMachine(); last_state = now; }
   if (now - last_sensor >= 100) { updateSensors(); last_sensor = now; }
-  if (now - last_send >= 2000) { sendSensorData(); last_send = now; }
   if (now - last_check >= 5000) { checkConnections(); last_check = now; }
 
   updateManual();
+
+  // Publish the readings every 2 seconds. -1 means not available.
+  unsigned long currentMillis = millis();
+  if (currentMillis - previousMillis >= PUBLISH_INTERVAL) {
+    previousMillis = currentMillis;
+
+    float temperature = sensors.temp_ok ? sensors.temperature : -1.0f;
+    float ph = sensors.ph_ok ? sensors.ph_value : -1.0f;
+    float salinity = sensors.tds_ok ? sensors.tds_value / 1000.0f : -1.0f;  // TDS ppm to ppt
+    float ammonia = -1.0f;  // no ammonia sensor yet
+    float turbidity = sensors.turbidity_ok ? sensors.turbidity : -1.0f;
+    float dissolvedOxygen = sensors.do_ok ? sensors.do_value : -1.0f;
+
+    rabbitMQSending(temperature,ph,salinity,ammonia,turbidity,dissolvedOxygen); 
+
+  }
+
   delay(1);
 }
